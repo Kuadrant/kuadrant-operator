@@ -28,6 +28,7 @@ import (
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 	"github.com/kuadrant/kuadrant-operator/cmd/extensions/oidc-policy/api/v1alpha1"
 	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
+	"github.com/kuadrant/kuadrant-operator/internal/utils"
 	extcontroller "github.com/kuadrant/kuadrant-operator/pkg/extension/controller"
 	"github.com/kuadrant/kuadrant-operator/pkg/extension/types"
 )
@@ -44,7 +45,17 @@ type ingressGatewayInfo struct {
 	Protocol  gatewayapiv1.ProtocolType `json:"protocol"`
 	Port      int32                     `json:"port"`
 	url       *url.URL
+
+	// ListenerHostnames has the hostname of every listener, empty for listeners without one.
+	ListenerHostnames []string `json:"listenerHostnames"`
 }
+
+const ingressGatewayExpression = `{"protocol": self.findGateways()[0].spec.listeners[0].protocol,
+		"hostname": self.findGateways()[0].spec.listeners[0].hostname,
+		"port": self.findGateways()[0].spec.listeners[0].port,
+		"name": self.findGateways()[0].metadata.name,
+		"namespace": self.findGateways()[0].metadata.namespace,
+		"listenerHostnames": self.findGateways()[0].spec.listeners.map(l, l.hostname)}`
 
 // isExactHost reports whether h is a real host name, not empty and not a wildcard pattern
 // like "*.example.com" (which is valid on a Gateway listener but not in a URL or cookie).
@@ -78,7 +89,35 @@ func publicHost(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (string, erro
 	if errs := validation.IsDNS1123Subdomain(redirectHost); len(errs) > 0 {
 		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q is not a valid route hostname: %s", redirectHost, strings.Join(errs, ", ")))
 	}
+	// The callback route can attach to any listener of the gateway, not just the first one.
+	if !slices.ContainsFunc(igw.ListenerHostnames, func(h string) bool {
+		return h == "" || utils.Name(redirectHost).SubsetOf(utils.Name(h))
+	}) {
+		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q does not match any listener of gateway %s/%s", redirectHost, igw.Namespace, igw.Name))
+	}
 	return redirectHost, nil
+}
+
+// checkAppHost returns an ErrInvalid when the cookies set for the redirectURI host
+// can't reach any hostname of the target HTTPRoute, because login can't finish then.
+func (r *OIDCPolicyReconciler) checkAppHost(ctx context.Context, pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) error {
+	if isExactHost(igw.Hostname) || pol.Spec.TargetRef.Kind != gatewayapiv1.Kind(machinery.HTTPRouteGroupKind.Kind) {
+		return nil
+	}
+	host, err := publicHost(pol, igw)
+	if err != nil {
+		return err
+	}
+	route := &gatewayapiv1.HTTPRoute{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: pol.Namespace, Name: string(pol.Spec.TargetRef.Name)}, route); err != nil {
+		return err
+	}
+	if len(route.Spec.Hostnames) == 0 || slices.ContainsFunc(route.Spec.Hostnames, func(h gatewayapiv1.Hostname) bool {
+		return utils.Name(host).SubsetOf(utils.Name(h)) || strings.HasSuffix(string(h), "."+host)
+	}) {
+		return nil
+	}
+	return kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("cookies for spec.provider.redirectURI host %q can't reach any hostname of HTTPRoute %s/%s, use one of its hostnames in redirectURI", host, route.Namespace, route.Name))
 }
 
 func (g *ingressGatewayInfo) GetURL() *url.URL {
@@ -151,11 +190,7 @@ func (r *OIDCPolicyReconciler) Reconcile(ctx context.Context, request reconcile.
 		ctx,
 		kCtx,
 		oidcPolicy,
-		`{"protocol": self.findGateways()[0].spec.listeners[0].protocol,
-		"hostname": self.findGateways()[0].spec.listeners[0].hostname,
-		"port": self.findGateways()[0].spec.listeners[0].port,
-		"name": self.findGateways()[0].metadata.name,
-		"namespace": self.findGateways()[0].metadata.namespace}`,
+		ingressGatewayExpression,
 		true)
 
 	if err != nil {
@@ -186,6 +221,11 @@ func (r *OIDCPolicyReconciler) Reconcile(ctx context.Context, request reconcile.
 }
 
 func (r *OIDCPolicyReconciler) reconcileSpec(ctx context.Context, pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*v1alpha1.OIDCPolicyStatus, error) {
+	if err := r.checkAppHost(ctx, pol, igw); err != nil {
+		r.Logger.Error(err, "Failed to check the app host")
+		return calculateErrorStatus(pol, err), err
+	}
+
 	// Reconcile AuthPolicy for the oidc policy http route
 	mainAuthPol, err := r.reconcileMainAuthPolicy(ctx, pol, igw)
 	if err != nil {

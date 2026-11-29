@@ -3,16 +3,24 @@
 package controller
 
 import (
+	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/google/cel-go/cel"
+	"github.com/kuadrant/policy-machinery/machinery"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/kuadrant/kuadrant-operator/cmd/extensions/oidc-policy/api/v1alpha1"
 	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
+	celext "github.com/kuadrant/kuadrant-operator/pkg/cel/ext"
 	extcontroller "github.com/kuadrant/kuadrant-operator/pkg/extension/controller"
+	extpb "github.com/kuadrant/kuadrant-operator/pkg/extension/grpc/v1"
 )
 
 // Tests for https://github.com/Kuadrant/kuadrant-operator/issues/1504:
@@ -42,6 +50,8 @@ func hostnameTestGateway(hostname string, protocol gatewayapiv1.ProtocolType, po
 		Namespace: "api-gateway",
 		Protocol:  protocol,
 		Port:      port,
+
+		ListenerHostnames: []string{hostname},
 	}
 }
 
@@ -222,6 +232,8 @@ func TestNoExactHost_PolicyIsInvalid(t *testing.T) {
 		{name: "wildcard listener without redirectURI", listenerHost: "*.example.com"},
 		{name: "empty listener without redirectURI", listenerHost: ""},
 		{name: "wildcard redirectURI", listenerHost: "*.example.com", redirectURI: "https://*.example.com/auth/callback"},
+		{name: "redirectURI host outside the wildcard listener", listenerHost: "*.example.com", redirectURI: "https://login.example.net/auth/callback"},
+		{name: "wildcard listener does not match its parent domain", listenerHost: "*.example.com", redirectURI: "https://example.com/auth/callback"},
 		{name: "trailing dot redirectURI host", listenerHost: "", redirectURI: "https://bakery.example.com./auth/callback"},
 	}
 
@@ -254,5 +266,209 @@ func TestNoExactHost_PolicyIsInvalid(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRedirectHost_CanMatchAnyListener(t *testing.T) {
+	for name, other := range map[string]string{
+		"exact listener":             "login.example.net",
+		"wildcard listener":          "*.example.net",
+		"listener without hostname":  "",
+		"wildcard covers two labels": "*.net",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pol := hostnameTestPolicy("https://login.example.net/auth/callback")
+			igw := hostnameTestGateway("*.example.com", gatewayapiv1.HTTPSProtocolType, 443)
+			igw.ListenerHostnames = append(igw.ListenerHostnames, other)
+
+			host, err := publicHost(pol, igw)
+			if err != nil {
+				t.Fatalf("publicHost returned an unexpected error: %v", err)
+			}
+			if host != "login.example.net" {
+				t.Errorf("host: got %q, want login.example.net", host)
+			}
+		})
+	}
+}
+
+type gatewayDAG struct {
+	gateway *extpb.Gateway
+}
+
+func (d gatewayDAG) FindGatewaysFor([]*extpb.TargetRef) ([]*extpb.Gateway, error) {
+	return []*extpb.Gateway{d.gateway}, nil
+}
+
+func (d gatewayDAG) FindPoliciesFor([]*extpb.TargetRef, machinery.Policy) ([]*extpb.Policy, error) {
+	return nil, nil
+}
+
+func TestIngressGatewayExpression_ReadsEveryListenerHostname(t *testing.T) {
+	env, err := cel.NewEnv(celext.CelExt(gatewayDAG{gateway: &extpb.Gateway{
+		Metadata: &extpb.Metadata{Name: "ingressgateway", Namespace: "api-gateway"},
+		Spec: &extpb.GatewaySpec{Listeners: []*extpb.Listener{
+			{Hostname: "*.example.com", Protocol: "HTTPS", Port: 443},
+			{Protocol: "HTTP", Port: 80},
+		}},
+	}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast, issues := env.Compile(ingressGatewayExpression)
+	if issues.Err() != nil {
+		t.Fatal(issues.Err())
+	}
+	program, err := env.Program(ast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	val, _, err := program.Eval(map[string]any{"self": &extpb.Policy{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := val.ConvertToNative(reflect.TypeOf(ingressGatewayInfo{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := ingressGatewayInfo{
+		Hostname:          "*.example.com",
+		Name:              "ingressgateway",
+		Namespace:         "api-gateway",
+		Protocol:          gatewayapiv1.HTTPSProtocolType,
+		Port:              443,
+		ListenerHostnames: []string{"*.example.com", ""},
+	}
+	if !reflect.DeepEqual(native, want) {
+		t.Errorf("got %+v, want %+v", native, want)
+	}
+}
+
+func shopRouteReconciler(t *testing.T, hostnames ...gatewayapiv1.Hostname) *OIDCPolicyReconciler {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := gatewayapiv1.Install(scheme); err != nil {
+		t.Fatal(err)
+	}
+	r := NewOIDCPolicyReconciler()
+	r.Scheme = scheme
+	r.Client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(&gatewayapiv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "shop", Namespace: "bakery"},
+		Spec:       gatewayapiv1.HTTPRouteSpec{Hostnames: hostnames},
+	}).Build()
+	return r
+}
+
+func TestCheckAppHost(t *testing.T) {
+	tests := []struct {
+		name           string
+		listenerHost   string
+		redirectURI    string
+		targetKind     gatewayapiv1.Kind
+		routeHostnames []gatewayapiv1.Hostname
+		wantInvalid    bool
+	}{
+		{
+			name:           "app and redirectURI on sibling hosts",
+			listenerHost:   "*.example.com",
+			redirectURI:    "https://login.example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"shop.example.com"},
+			wantInvalid:    true,
+		},
+		{
+			name:           "sibling hosts on a listener without hostname",
+			redirectURI:    "https://login.example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"shop.example.com"},
+			wantInvalid:    true,
+		},
+		{
+			name:           "similar suffix is not a subdomain",
+			redirectURI:    "https://example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"shopexample.com"},
+			wantInvalid:    true,
+		},
+		{
+			name:           "redirectURI host is one of the app hosts",
+			listenerHost:   "*.example.com",
+			redirectURI:    "https://Shop.example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"www.example.com", "shop.example.com"},
+		},
+		{
+			name:           "redirectURI host matches a wildcard app host",
+			listenerHost:   "*.example.com",
+			redirectURI:    "https://shop.example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"*.example.com"},
+		},
+		{
+			name:           "cookie for the parent domain reaches the app",
+			redirectURI:    "https://example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"shop.example.com"},
+		},
+		{
+			name:         "route without hostnames",
+			listenerHost: "*.example.com",
+			redirectURI:  "https://login.example.com/auth/callback",
+			targetKind:   "HTTPRoute",
+		},
+		{
+			name:           "exact listener is left alone",
+			listenerHost:   "gateway.internal",
+			redirectURI:    "https://public.example.com/auth/callback",
+			targetKind:     "HTTPRoute",
+			routeHostnames: []gatewayapiv1.Hostname{"shop.example.com"},
+		},
+		{
+			name:           "policy on a Gateway",
+			listenerHost:   "*.example.com",
+			redirectURI:    "https://login.example.com/auth/callback",
+			targetKind:     "Gateway",
+			routeHostnames: []gatewayapiv1.Hostname{"shop.example.com"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pol := hostnameTestPolicy(tt.redirectURI)
+			pol.Spec.TargetRef.Kind = tt.targetKind
+			pol.Spec.TargetRef.Name = "shop"
+			igw := hostnameTestGateway(tt.listenerHost, gatewayapiv1.HTTPSProtocolType, 443)
+
+			err := shopRouteReconciler(t, tt.routeHostnames...).checkAppHost(context.Background(), pol, igw)
+
+			if !tt.wantInvalid {
+				if err != nil {
+					t.Errorf("want no error, got: %v", err)
+				}
+				return
+			}
+			var invalid kuadrant.ErrInvalid
+			if !errors.As(err, &invalid) {
+				t.Errorf("want a kuadrant.ErrInvalid, got %T: %v", err, err)
+			}
+		})
+	}
+}
+
+func TestReconcileSpec_RejectsUnreachableAppHostFirst(t *testing.T) {
+	pol := hostnameTestPolicy("https://login.example.com/auth/callback")
+	pol.Spec.TargetRef.Kind = "HTTPRoute"
+	pol.Spec.TargetRef.Name = "shop"
+	igw := hostnameTestGateway("*.example.com", gatewayapiv1.HTTPSProtocolType, 443)
+
+	status, err := shopRouteReconciler(t, "shop.example.com").reconcileSpec(context.Background(), pol, igw)
+
+	var invalid kuadrant.ErrInvalid
+	if !errors.As(err, &invalid) {
+		t.Fatalf("want a kuadrant.ErrInvalid, got %T: %v", err, err)
+	}
+	if len(status.Conditions) != 1 || status.Conditions[0].Status != metav1.ConditionFalse || status.Conditions[0].Reason != "Invalid" {
+		t.Errorf("want only Accepted=False with reason Invalid, got %+v", status.Conditions)
 	}
 }

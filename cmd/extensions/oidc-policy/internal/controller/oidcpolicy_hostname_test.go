@@ -304,12 +304,15 @@ func (d gatewayDAG) FindPoliciesFor([]*extpb.TargetRef, machinery.Policy) ([]*ex
 	return nil, nil
 }
 
-func TestIngressGatewayExpression_ReadsEveryListenerHostname(t *testing.T) {
+func TestIngressGatewayExpression_ReadsHTTPAndHTTPSListenerHostnames(t *testing.T) {
 	env, err := cel.NewEnv(celext.CelExt(gatewayDAG{gateway: &extpb.Gateway{
 		Metadata: &extpb.Metadata{Name: "ingressgateway", Namespace: "api-gateway"},
 		Spec: &extpb.GatewaySpec{Listeners: []*extpb.Listener{
 			{Hostname: "*.example.com", Protocol: "HTTPS", Port: 443},
-			{Protocol: "HTTP", Port: 80},
+			{Protocol: "TCP", Port: 5432},
+			{Hostname: "db.example.net", Protocol: "TLS", Port: 8443},
+			{Hostname: "login.example.net", Protocol: "HTTP", Port: 80},
+			{Protocol: "HTTP", Port: 8080},
 		}},
 	}}))
 	if err != nil {
@@ -338,7 +341,7 @@ func TestIngressGatewayExpression_ReadsEveryListenerHostname(t *testing.T) {
 		Namespace:         "api-gateway",
 		Protocol:          gatewayapiv1.HTTPSProtocolType,
 		Port:              443,
-		ListenerHostnames: []string{"*.example.com", ""},
+		ListenerHostnames: []string{"*.example.com", "login.example.net", ""},
 	}
 	if !reflect.DeepEqual(native, want) {
 		t.Errorf("got %+v, want %+v", native, want)

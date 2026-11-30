@@ -46,7 +46,7 @@ type ingressGatewayInfo struct {
 	Port      int32                     `json:"port"`
 	url       *url.URL
 
-	// ListenerHostnames has the hostname of every listener, empty for listeners without one.
+	// ListenerHostnames has the hostname of every HTTP and HTTPS listener, empty for listeners without one.
 	ListenerHostnames []string `json:"listenerHostnames"`
 }
 
@@ -55,7 +55,7 @@ const ingressGatewayExpression = `{"protocol": self.findGateways()[0].spec.liste
 		"port": self.findGateways()[0].spec.listeners[0].port,
 		"name": self.findGateways()[0].metadata.name,
 		"namespace": self.findGateways()[0].metadata.namespace,
-		"listenerHostnames": self.findGateways()[0].spec.listeners.map(l, l.hostname)}`
+		"listenerHostnames": self.findGateways()[0].spec.listeners.filter(l, l.protocol in ['HTTP', 'HTTPS']).map(l, l.hostname)}`
 
 // isExactHost reports whether h is a real host name, not empty and not a wildcard pattern
 // like "*.example.com" (which is valid on a Gateway listener but not in a URL or cookie).
@@ -89,11 +89,11 @@ func publicHost(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (string, erro
 	if errs := validation.IsDNS1123Subdomain(redirectHost); len(errs) > 0 {
 		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q is not a valid route hostname: %s", redirectHost, strings.Join(errs, ", ")))
 	}
-	// The callback route can attach to any listener of the gateway, not just the first one.
+	// The callback route can attach to any HTTP or HTTPS listener of the gateway, not just the first one.
 	if !slices.ContainsFunc(igw.ListenerHostnames, func(h string) bool {
 		return h == "" || utils.Name(redirectHost).SubsetOf(utils.Name(h))
 	}) {
-		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q does not match any listener of gateway %s/%s", redirectHost, igw.Namespace, igw.Name))
+		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q does not match any HTTP or HTTPS listener of gateway %s/%s", redirectHost, igw.Namespace, igw.Name))
 	}
 	return redirectHost, nil
 }

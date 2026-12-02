@@ -422,6 +422,7 @@ rules:
   - dns-operator-remote-cluster-role
   - limitador-operator-controller-manager
   - limitador-operator-manager-role
+  - mcp-gateway-cluster-reader
   - mcp-gateway-controller
   resources:
   - clusterroles

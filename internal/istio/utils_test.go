@@ -405,6 +405,30 @@ func TestBuildWasmFilterConfigVmID(t *testing.T) {
 	assert.Equal(t, remote["sha256"], sha)
 }
 
+// The remote wasm fetch must retry with backoff long enough to outlast the
+// gateway startup probe; otherwise a brief wasm server outage at gateway start
+// leaves the filter failed closed while the pod reports Ready.
+func TestBuildWasmFilterConfigRetryPolicy(t *testing.T) {
+	filterConfig, err := buildWasmFilterConfig("http://example.com/plugin.wasm", "", "abc", "kuadrant-operator-wasm", nil)
+	assert.NilError(t, err)
+
+	config := filterConfig["config"].(map[string]any)
+	remote := config["vm_config"].(map[string]any)["code"].(map[string]any)["remote"].(map[string]any)
+
+	retryPolicy, ok := remote["retry_policy"].(map[string]any)
+	assert.Assert(t, ok, "code.remote.retry_policy should be a map")
+	assert.Equal(t, retryPolicy["num_retries"], wasmFetchNumRetries)
+
+	backOff, ok := retryPolicy["retry_back_off"].(map[string]any)
+	assert.Assert(t, ok, "retry_policy.retry_back_off should be a map")
+	assert.Equal(t, backOff["base_interval"], wasmFetchBaseInterval)
+	assert.Equal(t, backOff["max_interval"], wasmFetchMaxInterval)
+
+	// The patch must still serialize into a valid EnvoyFilter patch.
+	_, err = BuildEnvoyFilterWasmPatch("http://example.com/plugin.wasm", "", "abc", "kuadrant-operator-wasm", nil)
+	assert.NilError(t, err)
+}
+
 // TestEqualEnvoyFiltersWasmConfigEncoding verifies that EqualEnvoyFilters compares
 // the embedded wasm-shim config semantically, so that the same config encoded as
 // plain JSON (as written by a pre-upgrade operator) and as the gzip+base64 envelope

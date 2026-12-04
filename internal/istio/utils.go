@@ -28,6 +28,22 @@ import (
 
 const GatewayNameLabel = "gateway.networking.k8s.io/gateway-name"
 
+// Retry policy for the remote wasm module fetch. Without it Envoy gives up
+// after a single quick retry; when the wasm server is briefly unreachable at
+// gateway start (operator restarting, Service without endpoints) the filter
+// then fails closed for the lifetime of the proxy while the pod reports Ready.
+// While Envoy retries, the listener stays warming and the pod is not Ready, so
+// the total retry time must exceed the gateway startup probe window (Istio
+// default 30 x 1s): the probe then restarts the proxy until the module loads.
+// Envoy's backoff is jittered, so the effective total is much lower than the
+// sum of the maximum intervals.
+const (
+	wasmFetchNumRetries     = 40
+	wasmFetchBaseInterval   = "1s"
+	wasmFetchMaxInterval    = "15s"
+	wasmFetchRequestTimeout = "10s"
+)
+
 var (
 	EnvoyFiltersResource       = istioclientgonetworkingv1alpha3.SchemeGroupVersion.WithResource("envoyfilters")
 	WasmPluginsResource        = istioclientgoextensionv1alpha1.SchemeGroupVersion.WithResource("wasmplugins")
@@ -124,10 +140,17 @@ func buildWasmFilterConfig(wasmURL, imagePullSecret, imageSHA, clusterName strin
 				"remote": map[string]any{
 					"http_uri": map[string]any{
 						"uri":     wasmURL,
-						"timeout": "10s",
+						"timeout": wasmFetchRequestTimeout,
 						"cluster": clusterName,
 					},
 					"sha256": imageSHA,
+					"retry_policy": map[string]any{
+						"retry_back_off": map[string]any{
+							"base_interval": wasmFetchBaseInterval,
+							"max_interval":  wasmFetchMaxInterval,
+						},
+						"num_retries": wasmFetchNumRetries,
+					},
 				},
 			},
 			"allow_precompiled": true,

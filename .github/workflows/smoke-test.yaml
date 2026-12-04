@@ -27,7 +27,7 @@ jobs:
     needs: pre-job
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     defaults:
       run:
         shell: bash

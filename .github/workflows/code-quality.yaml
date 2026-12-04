@@ -36,7 +36,7 @@ jobs:
     if: needs.pre-job.outputs.should_skip != 'true'
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     defaults:
       run:
         shell: bash
@@ -137,7 +137,7 @@ jobs:
     if: needs.pre-job.outputs.should_skip != 'true'
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     permissions:
       contents: read
       checks: write

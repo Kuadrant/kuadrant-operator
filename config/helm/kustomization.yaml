@@ -19,3 +19,11 @@ patches:
     kind: Namespace
     metadata:
       name: kuadrant-system
+# Placeholder substituted by `make helm-build` with the .Values.controllerManager.resources template
+- target:
+    kind: Deployment
+    name: kuadrant-operator-controller-manager
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/resources
+      value: HELM_CONTROLLER_MANAGER_RESOURCES

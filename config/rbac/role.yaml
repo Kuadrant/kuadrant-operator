@@ -169,7 +169,6 @@ rules:
   - oidcpolicies
   - planpolicies
   - telemetrypolicies
-  - threatpolicies
   verbs:
   - get
   - list
@@ -182,7 +181,6 @@ rules:
   - oidcpolicies/finalizers
   - planpolicies/finalizers
   - telemetrypolicies/finalizers
-  - threatpolicies/finalizers
   verbs:
   - update
 - apiGroups:
@@ -191,7 +189,6 @@ rules:
   - oidcpolicies/status
   - planpolicies/status
   - telemetrypolicies/status
-  - threatpolicies/status
   verbs:
   - get
   - patch
@@ -417,6 +414,9 @@ rules:
   - authorino-manager-role
   - authorino-operator
   - authorino-operator-manager
+  - authorino-set-cluster-wide
+  - authorino-set-image
+  - authorino-set-superseding-host-subsets
   - developer-portal-controller-manager-role
   - dns-operator-manager-role
   - dns-operator-remote-cluster-role

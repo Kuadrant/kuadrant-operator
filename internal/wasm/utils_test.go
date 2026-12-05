@@ -9,18 +9,16 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
-	"github.com/kuadrant/kuadrant-operator/api/v1beta1"
-	"github.com/kuadrant/policy-machinery/machinery"
-
-	"gotest.tools/assert"
-	"k8s.io/utils/ptr"
-
 	"github.com/google/go-cmp/cmp"
+	"github.com/kuadrant/policy-machinery/machinery"
 	"google.golang.org/protobuf/types/known/structpb"
+	"gotest.tools/assert"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/utils/ptr"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/yaml"
 
+	"github.com/kuadrant/kuadrant-operator/api/v1beta1"
 	kuadrantgatewayapi "github.com/kuadrant/kuadrant-operator/internal/gatewayapi"
 )
 
@@ -273,10 +271,10 @@ func TestPredicatesFromHTTPRouteMatch(t *testing.T) {
 	})
 
 	assert.Equal(t, predicates[0], "request.method == 'TRACE'")
-	assert.Equal(t, predicates[1], "request.url_path.startsWith('/admin')")
-	assert.Equal(t, predicates[2], "request.headers.exists(h, h.lowerAscii() == 'x-auth' && request.headers[h] == 'kuadrant')")
-	assert.Equal(t, predicates[3], "'foo' in queryMap(request.query) ? queryMap(request.query)['foo'] == 'bar' : false")
-	assert.Equal(t, predicates[4], "'kua' in queryMap(request.query) ? queryMap(request.query)['kua'] == 'drant' : false")
+	assert.Equal(t, predicates[1], `request.url_path.startsWith("/admin")`)
+	assert.Equal(t, predicates[2], `request.headers.exists(h, h.lowerAscii() == "x-auth" && request.headers[h] == "kuadrant")`)
+	assert.Equal(t, predicates[3], `"foo" in queryMap(request.query) ? queryMap(request.query)["foo"] == "bar" : false`)
+	assert.Equal(t, predicates[4], `"kua" in queryMap(request.query) ? queryMap(request.query)["kua"] == "drant" : false`)
 	assert.Equal(t, len(predicates), 5)
 }
 
@@ -333,7 +331,7 @@ func TestPredicatesFromGRPCRouteMatch(t *testing.T) {
 				},
 			},
 			expectedPredicates: []string{
-				"request.url_path.matches('^/com\\.example\\..*Service/Get.*$')",
+				`request.url_path.matches("^/com\\.example\\..*Service/Get.*$")`,
 			},
 		},
 		{
@@ -345,7 +343,7 @@ func TestPredicatesFromGRPCRouteMatch(t *testing.T) {
 				},
 			},
 			expectedPredicates: []string{
-				"request.url_path.matches('^/com\\.example\\..*/.*$')",
+				`request.url_path.matches("^/com\\.example\\..*/.*$")`,
 			},
 		},
 		{
@@ -357,7 +355,7 @@ func TestPredicatesFromGRPCRouteMatch(t *testing.T) {
 				},
 			},
 			expectedPredicates: []string{
-				"request.url_path.matches('^/[^/]+/Get.*$')",
+				`request.url_path.matches("^/[^/]+/Get.*$")`,
 			},
 		},
 		{
@@ -394,8 +392,8 @@ func TestPredicatesFromGRPCRouteMatch(t *testing.T) {
 			},
 			expectedPredicates: []string{
 				"request.url_path == '/example.Service/Echo'",
-				"request.headers.exists(h, h.lowerAscii() == 'x-tenant' && request.headers[h] == 'acme')",
-				"request.headers.exists(h, h.lowerAscii() == 'x-env' && request.headers[h] == 'prod')",
+				`request.headers.exists(h, h.lowerAscii() == "x-tenant" && request.headers[h] == "acme")`,
+				`request.headers.exists(h, h.lowerAscii() == "x-env" && request.headers[h] == "prod")`,
 			},
 		},
 		{
@@ -410,7 +408,7 @@ func TestPredicatesFromGRPCRouteMatch(t *testing.T) {
 				},
 			},
 			expectedPredicates: []string{
-				"request.headers.exists(h, h.lowerAscii() == 'x-api-key' && request.headers[h] == 'secret')",
+				`request.headers.exists(h, h.lowerAscii() == "x-api-key" && request.headers[h] == "secret")`,
 			},
 		},
 	}
@@ -1887,4 +1885,18 @@ func TestHTTPRuleListIndex(t *testing.T) {
 
 	// The reason for using the numeric index rather than the name: rule-2 must precede rule-10.
 	assert.Assert(t, httpRuleListIndex(route, "rule-2") < httpRuleListIndex(route, "rule-10"))
+}
+
+func TestServiceBuilderSnapshots(t *testing.T) {
+	logger := logr.Discard()
+	builder := NewServiceBuilder(&logger)
+	first := builder.Build()
+	builder.WithService("later", Service{Endpoint: "later"})
+	if _, ok := first["later"]; ok {
+		t.Fatal("later builder changes mutated an existing snapshot")
+	}
+	first["local"] = Service{Endpoint: "local"}
+	if _, ok := builder.Build()["local"]; ok {
+		t.Fatal("snapshot mutation leaked into builder")
+	}
 }

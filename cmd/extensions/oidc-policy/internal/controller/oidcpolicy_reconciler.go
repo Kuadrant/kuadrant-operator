@@ -99,7 +99,7 @@ func publicHost(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (string, erro
 }
 
 // checkAppHost returns an ErrInvalid when the cookies set for the redirectURI host
-// can't reach any hostname of the target HTTPRoute, because login can't finish then.
+// can't reach every hostname of the target HTTPRoute, because login can't finish on the others.
 func (r *OIDCPolicyReconciler) checkAppHost(ctx context.Context, pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) error {
 	if isExactHost(igw.Hostname) || pol.Spec.TargetRef.Kind != gatewayapiv1.Kind(machinery.HTTPRouteGroupKind.Kind) {
 		return nil
@@ -112,12 +112,13 @@ func (r *OIDCPolicyReconciler) checkAppHost(ctx context.Context, pol *v1alpha1.O
 	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: pol.Namespace, Name: string(pol.Spec.TargetRef.Name)}, route); err != nil {
 		return err
 	}
-	if len(route.Spec.Hostnames) == 0 || slices.ContainsFunc(route.Spec.Hostnames, func(h gatewayapiv1.Hostname) bool {
-		return utils.Name(host).SubsetOf(utils.Name(h)) || strings.HasSuffix(string(h), "."+host)
-	}) {
+	i := slices.IndexFunc(route.Spec.Hostnames, func(h gatewayapiv1.Hostname) bool {
+		return string(h) != host && !strings.HasSuffix(string(h), "."+host)
+	})
+	if i < 0 {
 		return nil
 	}
-	return kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("cookies for spec.provider.redirectURI host %q can't reach any hostname of HTTPRoute %s/%s, use one of its hostnames in redirectURI", host, route.Namespace, route.Name))
+	return kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("cookies for spec.provider.redirectURI host %q can't reach hostname %q of HTTPRoute %s/%s, every route hostname must be that host or one of its subdomains", host, route.Spec.Hostnames[i], route.Namespace, route.Name))
 }
 
 func (g *ingressGatewayInfo) GetURL() *url.URL {

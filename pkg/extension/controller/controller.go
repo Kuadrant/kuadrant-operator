@@ -2,11 +2,13 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"regexp"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -15,7 +17,7 @@ import (
 	"github.com/google/cel-go/common/types/ref"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -33,6 +35,7 @@ import (
 
 	basereconciler "github.com/kuadrant/kuadrant-operator/internal/reconcilers"
 	extpb "github.com/kuadrant/kuadrant-operator/pkg/extension/grpc/v1"
+	"github.com/kuadrant/kuadrant-operator/pkg/extension/protocol"
 	exttypes "github.com/kuadrant/kuadrant-operator/pkg/extension/types"
 	extutils "github.com/kuadrant/kuadrant-operator/pkg/extension/utils"
 )
@@ -42,8 +45,6 @@ const (
 	// cleanup (e.g. mutator/subscription deregistration) can occur prior to
 	// object deletion.
 	ExtensionFinalizer = "kuadrant.io/extensions"
-
-	protocolVersion = "1.0.0"
 
 	handshakeTimeout         = 10 * time.Second
 	defaultHeartbeatInterval = 15 * time.Second
@@ -96,6 +97,105 @@ type ExtensionController struct {
 	*basereconciler.BaseReconciler // TODO(didierofrivia): Next iteration, use policy machinery
 }
 
+type mutatorReconcileStateKey struct{}
+
+type mutatorPolicyKey struct {
+	Kind      string
+	Namespace string
+	Name      string
+}
+
+type trackedMutatorBinding struct {
+	targetRefGroup       string
+	targetRefKind        string
+	targetRefNamespace   string
+	targetRefName        string
+	targetRefSectionName string
+	domain               extpb.Domain
+	binding              string
+}
+
+// mutatorReconcileState is scoped to one SDK reconciliation. Extension authors
+// register mutators eagerly through AddDataTo; the SDK records the successful
+// registrations and closes the reconciliation with a single prune request.
+type mutatorReconcileState struct {
+	bindings map[mutatorPolicyKey]map[trackedMutatorBinding]struct{}
+}
+
+func newMutatorReconcileState() *mutatorReconcileState {
+	return &mutatorReconcileState{bindings: make(map[mutatorPolicyKey]map[trackedMutatorBinding]struct{})}
+}
+
+func reconciliationNeedsMoreWork(result reconcile.Result) bool {
+	// Requeue is deprecated, but existing extension implementations may still
+	// return it; pruning in that case would treat an incomplete pass as empty.
+	//nolint:staticcheck
+	return result.Requeue || result.RequeueAfter > 0
+}
+
+func mutatorKey(policy *extpb.Policy) mutatorPolicyKey {
+	metadata := policy.GetMetadata()
+	return mutatorPolicyKey{Kind: metadata.GetKind(), Namespace: metadata.GetNamespace(), Name: metadata.GetName()}
+}
+
+func (s *mutatorReconcileState) record(policy *extpb.Policy, domain extpb.Domain, binding string) {
+	key := mutatorKey(policy)
+	if s.bindings[key] == nil {
+		s.bindings[key] = make(map[trackedMutatorBinding]struct{})
+	}
+	for _, targetRef := range policy.GetTargetRefs() {
+		s.bindings[key][trackedMutatorBinding{
+			targetRefGroup:       targetRef.GetGroup(),
+			targetRefKind:        targetRef.GetKind(),
+			targetRefNamespace:   targetRef.GetNamespace(),
+			targetRefName:        targetRef.GetName(),
+			targetRefSectionName: targetRef.GetSectionName(),
+			domain:               domain,
+			binding:              binding,
+		}] = struct{}{}
+	}
+}
+
+func (s *mutatorReconcileState) protobufBindings(policy mutatorPolicyKey) []*extpb.MutatorBinding {
+	bindings := s.bindings[policy]
+	result := make([]*extpb.MutatorBinding, 0, len(bindings))
+	for binding := range bindings {
+		result = append(result, &extpb.MutatorBinding{
+			Domain:  binding.domain,
+			Binding: binding.binding,
+			TargetRef: &extpb.TargetRef{
+				Group:       binding.targetRefGroup,
+				Kind:        binding.targetRefKind,
+				Namespace:   binding.targetRefNamespace,
+				Name:        binding.targetRefName,
+				SectionName: binding.targetRefSectionName,
+			},
+		})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].TargetRef.GetGroup() != result[j].TargetRef.GetGroup() {
+			return result[i].TargetRef.GetGroup() < result[j].TargetRef.GetGroup()
+		}
+		if result[i].TargetRef.GetKind() != result[j].TargetRef.GetKind() {
+			return result[i].TargetRef.GetKind() < result[j].TargetRef.GetKind()
+		}
+		if result[i].TargetRef.GetNamespace() != result[j].TargetRef.GetNamespace() {
+			return result[i].TargetRef.GetNamespace() < result[j].TargetRef.GetNamespace()
+		}
+		if result[i].TargetRef.GetName() != result[j].TargetRef.GetName() {
+			return result[i].TargetRef.GetName() < result[j].TargetRef.GetName()
+		}
+		if result[i].TargetRef.GetSectionName() != result[j].TargetRef.GetSectionName() {
+			return result[i].TargetRef.GetSectionName() < result[j].TargetRef.GetSectionName()
+		}
+		if result[i].Domain != result[j].Domain {
+			return result[i].Domain < result[j].Domain
+		}
+		return result[i].Binding < result[j].Binding
+	})
+	return result
+}
+
 type informerCache interface {
 	GetInformer(ctx context.Context, obj client.Object, opts ...ctrlruntimecache.InformerGetOption) (ctrlruntimecache.Informer, error)
 	WaitForCacheSync(ctx context.Context) bool
@@ -125,8 +225,7 @@ func (ec *ExtensionController) Start(ctx context.Context) error {
 
 	// test path: supervise runs blocking in the foreground
 	if ec.manager == nil {
-		ec.superviseSession(ctx, reconcileChan)
-		return nil
+		return ec.superviseSession(ctx, reconcileChan)
 	}
 
 	ctrl, err := ctrlruntimectrl.New(ec.config.Name, ec.manager, ctrlruntimectrl.Options{Reconciler: ec})
@@ -139,39 +238,58 @@ func (ec *ExtensionController) Start(ctx context.Context) error {
 		}
 	}
 
+	managerCtx, stopManager := context.WithCancel(ctx)
+	defer stopManager()
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	supervisorDone := make(chan struct{})
+	var sessionErr error
 	go func() {
 		defer close(supervisorDone)
-		ec.superviseSession(sessionCtx, reconcileChan)
+		sessionErr = ec.superviseSession(sessionCtx, reconcileChan)
+		if sessionErr != nil {
+			stopManager()
+		}
 	}()
 
-	err = ec.manager.Start(ctx)
+	err = ec.manager.Start(managerCtx)
 	cancel()
 	<-supervisorDone
+	if sessionErr != nil {
+		return sessionErr
+	}
 	if err != nil {
 		return fmt.Errorf("error starting manager: %w", err)
 	}
 	return nil
 }
 
-func (ec *ExtensionController) superviseSession(ctx context.Context, reconcileChan chan ctrlruntimeevent.GenericEvent) {
+func (ec *ExtensionController) superviseSession(ctx context.Context, reconcileChan chan ctrlruntimeevent.GenericEvent) error {
 	defer ec.shutdown()
 	if ec.manager != nil {
 		if err := awaitCacheSync(ctx, ec.manager.GetCache(), ec.config.ForType); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			ec.logger.Error(err, "not handshaking")
-			return
+			return err
 		}
 	}
 	for {
 		owned, err := ec.handshakeWithBackoff(ctx)
 		if err != nil {
-			return
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
 		}
-		ec.logger.Info("handshake accepted", "extension", ec.config.Name, "policyKind", ec.config.PolicyKind)
+		operatorVersion := ec.extensionClient.peerVersion
+		ec.logger.Info("handshake accepted", "extension", ec.config.Name, "policyKind", ec.config.PolicyKind, "protocolVersion", protocol.Version, "operatorProtocolVersion", operatorVersion)
+		if operatorVersion != "" && operatorVersion != protocol.Version {
+			ec.logger.Info("extension and operator protocol versions differ but remain compatible", "extension", protocol.Version, "operator", operatorVersion)
+		}
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		ec.replayOwnedPolicies(ctx, owned, reconcileChan)
 
@@ -181,7 +299,7 @@ func (ec *ExtensionController) superviseSession(ctx context.Context, reconcileCh
 		cancel()
 
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 	}
 }
@@ -195,6 +313,11 @@ func (ec *ExtensionController) handshakeWithBackoff(ctx context.Context) ([]*ext
 		owned, err := ec.attemptHandshake(ctx)
 		if err == nil {
 			return owned, nil
+		}
+		var rejected *handshakeRejectedError
+		if errors.As(err, &rejected) && rejected.terminal() {
+			ec.logger.Error(err, "handshake permanently rejected, not retrying", "extension", ec.config.Name, "rejection", rejected.rejection.String(), "extension.protocolVersion", protocol.Version, "operator.protocolVersion", ec.extensionClient.peerVersion)
+			return nil, err
 		}
 		ec.logger.Error(err, "handshake attempt failed, retrying")
 		if !waitBackoff(ctx, &backoff) {
@@ -406,26 +529,37 @@ func (ec *ExtensionController) Reconcile(ctx context.Context, request reconcile.
 	}
 
 	ctx = ec.setupContext(ctx)
+	state := newMutatorReconcileState()
+	ctx = context.WithValue(ctx, mutatorReconcileStateKey{}, state)
 
 	// Ensure finalizer exists for both create and updates
 	if eventType == EventTypeCreate || eventType == EventTypeUpdate {
 		if err := ec.ensureFinalizer(ctx, request); err != nil {
-			if errors.IsNotFound(err) {
+			if apierrors.IsNotFound(err) {
 				return reconcile.Result{}, err
 			}
 			return reconcile.Result{RequeueAfter: time.Second}, err
 		}
 	}
-
 	// Call user reconcile function
 	ec.logger.Info("reconciling request", "namespace", request.Namespace, "name", request.Name, "event", eventType)
 	result, err := ec.config.Reconcile(ctx, request, ec)
 	if err != nil {
 		return result, err
 	}
+	// AddDataTo remains immediate for validation and feedback, but a requeue means
+	// this reconciliation has not reached a stable completion boundary. In
+	// particular, an empty binding set must not be mistaken for a completed
+	// reconciliation that intentionally removes every binding.
+	if reconciliationNeedsMoreWork(result) {
+		return result, nil
+	}
+	if err := ec.pruneTrackedMutators(ctx, request, state); err != nil {
+		return result, err
+	}
 
 	if err := ec.cleanupFinalizer(ctx, request); err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{RequeueAfter: time.Second}, err
@@ -545,6 +679,24 @@ func (ec *ExtensionController) AddDataTo(ctx context.Context, policy exttypes.Po
 		Binding:    binding,
 		Expression: expression,
 	})
+	if err == nil {
+		if state, ok := ctx.Value(mutatorReconcileStateKey{}).(*mutatorReconcileState); ok {
+			state.record(pbPolicy, pbDomain, binding)
+		}
+	}
+	return err
+}
+
+func (ec *ExtensionController) pruneTrackedMutators(ctx context.Context, request reconcile.Request, state *mutatorReconcileState) error {
+	policy := mutatorPolicyKey{Kind: ec.config.PolicyKind, Namespace: request.Namespace, Name: request.Name}
+	_, err := ec.extensionClient.client.PruneMutators(ctx, &extpb.PruneMutatorsRequest{
+		Policy: &extpb.Policy{Metadata: &extpb.Metadata{
+			Kind:      policy.Kind,
+			Namespace: policy.Namespace,
+			Name:      policy.Name,
+		}},
+		Bindings: state.protobufBindings(policy),
+	})
 	return err
 }
 
@@ -568,12 +720,16 @@ func (ec *ExtensionController) ClearPolicy(ctx context.Context, namespace, name,
 			Name:      name,
 		},
 	}
+	return ec.clearPolicy(ctx, pbPolicy)
+}
 
+func (ec *ExtensionController) clearPolicy(ctx context.Context, pbPolicy *extpb.Policy) error {
 	resp, err := ec.extensionClient.client.ClearPolicy(ctx, &extpb.ClearPolicyRequest{
 		Policy: pbPolicy,
 	})
-
-	ec.logger.Info("cleared policy", "subscriptions", resp.GetClearedSubscriptions(), "mutators", resp.GetClearedMutators())
+	if err == nil {
+		ec.logger.Info("cleared policy", "subscriptions", resp.GetClearedSubscriptions(), "mutators", resp.GetClearedMutators())
+	}
 	return err
 }
 

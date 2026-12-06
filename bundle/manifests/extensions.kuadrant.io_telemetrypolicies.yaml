@@ -20,8 +20,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          TelemetryPolicy enables custom metric labelling for Kuadrant data plane resources
-          through the use of dynamically evaluated CEL expressions.
+          TelemetryPolicy enables custom metric labelling and log field enrichment for
+          Kuadrant data plane resources through the use of dynamically evaluated CEL expressions.
         properties:
           apiVersion:
             description: |-
@@ -42,6 +42,35 @@ spec:
             type: object
           spec:
             properties:
+              logging:
+                description: Logging holds the telemetry logging configuration
+                properties:
+                  default:
+                    description: Default logging configuration that applies to all
+                      requests
+                    properties:
+                      fields:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Fields to add to auth decision log records, where keys are field names and values are
+                          CEL expressions referencing well-known attributes (e.g. auth.identity.sub).
+                          Expressions referencing `auth.*` are evaluated in the auth provider; unresolved
+                          logging fields are omitted. Other CEL evaluation failures follow the failure mode
+                          of the corresponding protection service.
+                          If missing values are expected, guard against them, for example:
+                          `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
+                        minProperties: 1
+                        type: object
+                        x-kubernetes-validations:
+                        - message: field names must not contain periods
+                          rule: self.all(k, !k.contains('.'))
+                    required:
+                    - fields
+                    type: object
+                required:
+                - default
+                type: object
               metrics:
                 description: Metrics holds the telemetry metrics configuration
                 properties:
@@ -54,7 +83,12 @@ spec:
                           type: string
                         description: |-
                           Labels to add to metrics, where keys are label names and values are CEL expressions.
-                          Only labels whose CEL expressions resolve successfully will be included.
+                          On the authorization action, expressions referencing `auth.*` are evaluated in the auth
+                          provider and unresolved metric labels are omitted. Any other CEL evaluation failure,
+                          including an `auth.*` expression on a rate-limit action, follows the failure mode of the
+                          corresponding protection service.
+                          If missing values are expected, guard against them, for example:
+                          `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
                         minProperties: 1
                         type: object
                     required:
@@ -110,9 +144,11 @@ spec:
                 - message: Invalid targetRef.kind. The only supported value is 'Gateway'
                   rule: self.kind == 'Gateway'
             required:
-            - metrics
             - targetRef
             type: object
+            x-kubernetes-validations:
+            - message: At least one of spec.metrics or spec.logging must be defined
+              rule: has(self.metrics) || has(self.logging)
           status:
             description: TelemetryPolicyStatus defines the observed state of TelemetryPolicy
             properties:

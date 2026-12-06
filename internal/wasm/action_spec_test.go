@@ -3,7 +3,11 @@
 package wasm
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -19,9 +23,9 @@ func TestEscapeCELString(t *testing.T) {
 		{`back\slash`, `back\\slash`},
 	}
 	for _, tc := range tests {
-		got := escapeCELString(tc.input)
+		got := EscapeCELString(tc.input)
 		if got != tc.expected {
-			t.Errorf("escapeCELString(%q) = %q, want %q", tc.input, got, tc.expected)
+			t.Errorf("EscapeCELString(%q) = %q, want %q", tc.input, got, tc.expected)
 		}
 	}
 }
@@ -57,6 +61,8 @@ func TestDomainAndFieldName(t *testing.T) {
 		{"auth.identity.user", "auth.identity", "user"},
 		{"simple", "", "simple"},
 		{"a.b.c.d", "a.b.c", "d"},
+		{"logging.fields.client_identity", "logging.fields", "client_identity"},
+		{"metrics.labels.model", "metrics.labels", "model"},
 	}
 	for _, tc := range tests {
 		domain, field := DomainAndFieldName(tc.input)
@@ -157,6 +163,39 @@ func TestMetadataCEL_ToCEL(t *testing.T) {
 				t.Errorf("got:\n%s\nwant:\n%s", got, tc.expected)
 			}
 		})
+	}
+}
+
+func TestBuildMetadataContextOrdersFields(t *testing.T) {
+	fields := map[string]string{
+		"user_id":    "request.auth.identity.userid",
+		"account_id": "request.auth.identity.accountid",
+		"method":     "request.method",
+		"path":       "request.path",
+	}
+	want := MetadataCEL{FilterMetadata: []FilterMetadataEntryCEL{{
+		Domain: "io.kuadrant.logging",
+		Fields: []MetadataFieldCEL{
+			{Key: "account_id", Expression: "request.auth.identity.accountid"},
+			{Key: "method", Expression: "request.method"},
+			{Key: "path", Expression: "request.path"},
+			{Key: "user_id", Expression: "request.auth.identity.userid"},
+		},
+	}}}
+
+	for i := 0; i < 100; i++ {
+		bindings := make([]DataBinding, 0, len(fields))
+		for field, expression := range fields {
+			bindings = append(bindings, DataBinding{
+				Domain:     "logging",
+				Field:      field,
+				Expression: expression,
+			})
+		}
+
+		if got := buildMetadataContext(bindings); !reflect.DeepEqual(got, want) {
+			t.Fatalf("iteration %d: buildMetadataContext() = %#v, want %#v", i, got, want)
+		}
 	}
 }
 
@@ -789,6 +828,10 @@ func TestBodyRefFieldName(t *testing.T) {
 		{"/model", "model"},
 		{"/a/b/c", "c"},
 		{"single", "single"},
+		{"/usage/total-tokens", "total_tokens"},
+		{"/usage/weird]key", "weird_key"},
+		{"/2024", "_2024"},
+		{"/usage/2tokens", "_2tokens"},
 	}
 	for _, tc := range tests {
 		got := bodyRefFieldName(tc.pointer)
@@ -806,6 +849,8 @@ func TestSanitizePointer(t *testing.T) {
 		{"/usage/total_tokens", "usage_total_tokens"},
 		{"/model", "model"},
 		{"/a/b/c", "a_b_c"},
+		{"/a/b" + pointerListKeySep + "/c/d" + pointerListKeySep + "number", "a_b__c_d_number"},
+		{"/2tokens", "_2tokens"},
 	}
 	for _, tc := range tests {
 		got := sanitizePointer(tc.pointer)
@@ -865,6 +910,79 @@ func TestExtractBodyRefs(t *testing.T) {
 			t.Errorf("expected 1 deduplicated ref, got %d", len(refs))
 		}
 	})
+
+	t.Run("list of candidates with type hint", func(t *testing.T) {
+		refs := extractBodyRefs(`responseBodyJSON(["/usage/total_tokens", "/usageMetadata/totalTokenCount"], "number")`)
+		if len(refs) != 1 {
+			t.Fatalf("expected 1 ref, got %d", len(refs))
+		}
+		if refs[0].Direction != "response" {
+			t.Errorf("direction = %q, want %q", refs[0].Direction, "response")
+		}
+		if refs[0].FieldName != "total_tokens" {
+			t.Errorf("fieldName = %q, want %q (leaf of first candidate)", refs[0].FieldName, "total_tokens")
+		}
+		expectedPointer := "/usage/total_tokens" + pointerListKeySep + "/usageMetadata/totalTokenCount" + pointerListKeySep + "number"
+		if refs[0].Pointer != expectedPointer {
+			t.Errorf("pointer = %q, want %q", refs[0].Pointer, expectedPointer)
+		}
+	})
+
+	t.Run("list of candidates without type hint", func(t *testing.T) {
+		refs := extractBodyRefs(`responseBodyJSON(["/a", "/b"])`)
+		if len(refs) != 1 {
+			t.Fatalf("expected 1 ref, got %d", len(refs))
+		}
+		expectedPointer := "/a" + pointerListKeySep + "/b" + pointerListKeySep
+		if refs[0].Pointer != expectedPointer {
+			t.Errorf("pointer = %q, want %q", refs[0].Pointer, expectedPointer)
+		}
+	})
+
+	t.Run("single-candidate list with type hint", func(t *testing.T) {
+		refs := extractBodyRefs(`requestBodyJSON(['/prompt'], "string")`)
+		if len(refs) != 1 {
+			t.Fatalf("expected 1 ref, got %d", len(refs))
+		}
+		if refs[0].Direction != "request" {
+			t.Errorf("direction = %q, want %q", refs[0].Direction, "request")
+		}
+		if refs[0].FieldName != "prompt" {
+			t.Errorf("fieldName = %q, want %q", refs[0].FieldName, "prompt")
+		}
+	})
+
+	t.Run("distinguishes lists differing only in order", func(t *testing.T) {
+		refs := extractBodyRefs(`responseBodyJSON(["/a", "/b"], "number") + responseBodyJSON(["/b", "/a"], "number")`)
+		if len(refs) != 2 {
+			t.Fatalf("expected 2 distinct refs (order matters), got %d", len(refs))
+		}
+	})
+
+	t.Run("list candidate containing a literal ']'", func(t *testing.T) {
+		// RFC 6901 reference tokens may legally contain "]", so the list matcher must not
+		// terminate at the first "]" it sees. FieldName is sanitized to "a_b" (rather than
+		// truncated to "a") to prove the full pointer "/usage/a]b" was captured before the
+		// CEL-identifier-safe substitution was applied.
+		refs := extractBodyRefs(`responseBodyJSON(["/usage/a]b"], "number")`)
+		if len(refs) != 1 {
+			t.Fatalf("expected 1 ref, got %d", len(refs))
+		}
+		if refs[0].FieldName != "a_b" {
+			t.Errorf("fieldName = %q, want %q", refs[0].FieldName, "a_b")
+		}
+	})
+
+	t.Run("single-quoted candidate containing a literal ']'", func(t *testing.T) {
+		refs := extractBodyRefs(`responseBodyJSON(['/usage/a]b', '/other'], "number")`)
+		if len(refs) != 1 {
+			t.Fatalf("expected 1 ref, got %d", len(refs))
+		}
+		expectedPointer := "/usage/a]b" + pointerListKeySep + "/other" + pointerListKeySep + "number"
+		if refs[0].Pointer != expectedPointer {
+			t.Errorf("pointer = %q, want %q", refs[0].Pointer, expectedPointer)
+		}
+	})
 }
 
 func TestBuildActions_NoBodyRefs(t *testing.T) {
@@ -873,6 +991,7 @@ func TestBuildActions_NoBodyRefs(t *testing.T) {
 			ServiceName: AuthServiceName,
 			Scope:       "my-auth",
 			Sources:     []string{"AuthPolicy/default/my-policy"},
+			Execution:   ExecutionParallel,
 		},
 		{
 			ServiceName: RateLimitServiceName,
@@ -890,6 +1009,12 @@ func TestBuildActions_NoBodyRefs(t *testing.T) {
 	}
 	if actions[1].ActionType() != ActionKindGrpc {
 		t.Errorf("actions[1] type = %s, want grpc", actions[1].ActionType())
+	}
+	if got := actions[0].Base().Execution; got != ExecutionParallel {
+		t.Errorf("auth execution = %q, want explicitly configured parallel", got)
+	}
+	if got := actions[1].Base().Execution; got != "" {
+		t.Errorf("rate-limit execution = %q, want wasm-shim's default", got)
 	}
 }
 
@@ -921,15 +1046,15 @@ func TestBuildActions_TokenLimitHitsAddend(t *testing.T) {
 	}
 	actions := BuildActions(specs)
 
-	// Expect: store action + check action + report action
+	// Expect: check action + store action + report action
 	if len(actions) != 3 {
 		t.Fatalf("expected 3 actions, got %d", len(actions))
 	}
 
-	// First action should be the store
-	store, ok := actions[0].(*StoreAction)
+	// The response store follows the request check.
+	store, ok := actions[1].(*StoreAction)
 	if !ok {
-		t.Fatalf("actions[0] type = %s, want store", actions[0].ActionType())
+		t.Fatalf("actions[1] type = %s, want store", actions[1].ActionType())
 	}
 	if store.Path != responseBodyStorePath {
 		t.Errorf("store path = %q, want %q", store.Path, responseBodyStorePath)
@@ -943,9 +1068,9 @@ func TestBuildActions_TokenLimitHitsAddend(t *testing.T) {
 	}
 
 	// Check action should be unchanged (no body refs in check spec)
-	checkGrpc, ok := actions[1].(*GrpcAction)
+	checkGrpc, ok := actions[0].(*GrpcAction)
 	if !ok {
-		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
+		t.Fatalf("actions[0] type = %s, want grpc", actions[0].ActionType())
 	}
 	if !checkGrpc.IsGuard {
 		t.Error("check action should be a guard")
@@ -993,14 +1118,14 @@ func TestBuildActions_ReservationActualAmount(t *testing.T) {
 	}
 	actions := BuildActions(specs)
 
-	// Expect: store action + reserve action + commit action
+	// Expect: reserve action + store action + commit action
 	if len(actions) != 3 {
 		t.Fatalf("expected 3 actions, got %d", len(actions))
 	}
 
-	store, ok := actions[0].(*StoreAction)
+	store, ok := actions[1].(*StoreAction)
 	if !ok {
-		t.Fatalf("actions[0] type = %s, want store", actions[0].ActionType())
+		t.Fatalf("actions[1] type = %s, want store", actions[1].ActionType())
 	}
 	if store.Path != responseBodyStorePath {
 		t.Errorf("store path = %q, want %q", store.Path, responseBodyStorePath)
@@ -1011,9 +1136,9 @@ func TestBuildActions_ReservationActualAmount(t *testing.T) {
 	}
 
 	// Reserve action should be unchanged (no body refs in its Reservation data)
-	reserveGrpc, ok := actions[1].(*GrpcAction)
+	reserveGrpc, ok := actions[0].(*GrpcAction)
 	if !ok {
-		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
+		t.Fatalf("actions[0] type = %s, want grpc", actions[0].ActionType())
 	}
 	if !reserveGrpc.IsGuard {
 		t.Error("reserve action should be a guard")
@@ -1036,6 +1161,60 @@ func TestBuildActions_ReservationActualAmount(t *testing.T) {
 	}
 	if strings.Contains(commitGrpc.MessageBuilder, "responseBodyJSON") {
 		t.Error("commit message should not contain responseBodyJSON after replacement")
+	}
+}
+
+func TestBuildActions_ListBodyRef(t *testing.T) {
+	specs := []ActionSpec{
+		{
+			ServiceName: RateLimitCheckServiceName,
+			Scope:       "my-scope",
+			Sources:     []string{"TokenRateLimitPolicy/default/my-trlp"},
+			ConditionalData: []ConditionalData{{
+				Data: []DataType{
+					{Value: &Expression{ExpressionItem: ExpressionItem{Key: "ratelimit.hits_addend", Value: "0"}}},
+				},
+			}},
+		},
+		{
+			ServiceName: RateLimitReportServiceName,
+			Scope:       "my-scope",
+			Sources:     []string{"TokenRateLimitPolicy/default/my-trlp"},
+			ConditionalData: []ConditionalData{{
+				Data: []DataType{
+					{Value: &Expression{ExpressionItem: ExpressionItem{
+						Key:   "ratelimit.hits_addend",
+						Value: `responseBodyJSON(["/usage/total_tokens", "/usageMetadata/totalTokenCount"], "number")`,
+					}}},
+				},
+			}},
+		},
+	}
+	actions := BuildActions(specs)
+
+	if len(actions) != 3 {
+		t.Fatalf("expected 3 actions, got %d", len(actions))
+	}
+
+	store, ok := actions[1].(*StoreAction)
+	if !ok {
+		t.Fatalf("actions[1] type = %s, want store", actions[1].ActionType())
+	}
+	expectedValue := `{"total_tokens": responseBodyJSON(["/usage/total_tokens", "/usageMetadata/totalTokenCount"], "number")}`
+	if store.Value != expectedValue {
+		t.Errorf("store value = %q, want %q", store.Value, expectedValue)
+	}
+
+	reportGrpc, ok := actions[2].(*GrpcAction)
+	if !ok {
+		t.Fatalf("actions[2] type = %s, want grpc", actions[2].ActionType())
+	}
+	if strings.Contains(reportGrpc.MessageBuilder, "responseBodyJSON") {
+		t.Error("report message should not contain responseBodyJSON after replacement")
+	}
+	expectedStorePath := responseBodyStorePath + ".total_tokens"
+	if !strings.Contains(reportGrpc.MessageBuilder, "uint("+expectedStorePath+")") {
+		t.Errorf("report message should reference store path for total_tokens, got:\n%s", reportGrpc.MessageBuilder)
 	}
 }
 
@@ -1148,6 +1327,111 @@ func TestBuildActions_CollidingLeafFieldNames(t *testing.T) {
 	}
 }
 
+func TestBuildActions_SanitizedKeyCollision(t *testing.T) {
+	// "/a" and "/_/a" both have leaf field name "a" (triggering the sanitized-pointer
+	// fallback), and sanitizePointer itself maps both to "a" (folding "_" the same way
+	// it folds "/"). Without disambiguation, one of the two extracted values would
+	// silently share the other's store path and be lost.
+	specs := []ActionSpec{
+		{
+			ServiceName: RateLimitReportServiceName,
+			Scope:       "my-scope",
+			Sources:     []string{"TokenRateLimitPolicy/default/my-trlp"},
+			ConditionalData: []ConditionalData{{
+				Data: []DataType{
+					{Value: &Expression{ExpressionItem: ExpressionItem{
+						Key:   "field1",
+						Value: `responseBodyJSON("/a")`,
+					}}},
+					{Value: &Expression{ExpressionItem: ExpressionItem{
+						Key:   "field2",
+						Value: `responseBodyJSON("/_/a")`,
+					}}},
+				},
+			}},
+		},
+	}
+	actions := BuildActions(specs)
+
+	if len(actions) != 2 {
+		t.Fatalf("expected 2 actions, got %d", len(actions))
+	}
+
+	store, ok := actions[0].(*StoreAction)
+	if !ok {
+		t.Fatalf("actions[0] type = %s, want store", actions[0].ActionType())
+	}
+
+	// Sorted pointer order ("/_/a" < "/a") claims "a" first; "/a" must be
+	// disambiguated to a distinct key rather than colliding on "a" too.
+	if !strings.Contains(store.Value, `"a": responseBodyJSON("/_/a")`) {
+		t.Errorf("store value should contain \"a\" mapped to /_/a, got: %s", store.Value)
+	}
+	if !strings.Contains(store.Value, `"a_2": responseBodyJSON("/a")`) {
+		t.Errorf("store value should contain a disambiguated key for /a, got: %s", store.Value)
+	}
+
+	grpc, ok := actions[1].(*GrpcAction)
+	if !ok {
+		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
+	}
+	if strings.Contains(grpc.MessageBuilder, "responseBodyJSON") {
+		t.Error("grpc message should not contain responseBodyJSON after replacement")
+	}
+	storePathPattern := regexp.MustCompile(`kuadrant\.internal\.response\.body\.[A-Za-z0-9_]+`)
+	gotPaths := make(map[string]bool)
+	for _, p := range storePathPattern.FindAllString(grpc.MessageBuilder, -1) {
+		gotPaths[p] = true
+	}
+	wantPaths := map[string]bool{
+		"kuadrant.internal.response.body.a":   true,
+		"kuadrant.internal.response.body.a_2": true,
+	}
+	if !reflect.DeepEqual(gotPaths, wantPaths) {
+		t.Errorf("grpc message store paths = %v, want %v (message:\n%s)", gotPaths, wantPaths, grpc.MessageBuilder)
+	}
+}
+
+// TestBuildActions_PunctuationInPointer guards against a regression where a JSON Pointer's
+// last segment contains characters that are legal in RFC 6901 (e.g. "-") but unsafe in the
+// generated CEL dot-access store path (e.g. "kuadrant.internal.response.body.total-tokens",
+// where CEL parses "-" as subtraction rather than part of an identifier). Such a pointer is
+// accepted by ResponseDataExtraction's CRD validation, so BuildActions must sanitize it.
+func TestBuildActions_PunctuationInPointer(t *testing.T) {
+	specs := []ActionSpec{
+		{
+			ServiceName: RateLimitCommitServiceName,
+			Scope:       "my-scope",
+			Sources:     []string{"TokenRateLimitPolicy/default/my-trlp"},
+			Reservation: &ReservationSpec{
+				ID:           "limit-a",
+				ActualAmount: `responseBodyJSON(["/usage/total-tokens"], "number")`,
+			},
+		},
+	}
+	actions := BuildActions(specs)
+
+	store, ok := actions[0].(*StoreAction)
+	if !ok {
+		t.Fatalf("actions[0] type = %s, want store", actions[0].ActionType())
+	}
+	if !strings.Contains(store.Value, `"total_tokens":`) {
+		t.Errorf("store value should use a sanitized key, got: %s", store.Value)
+	}
+
+	grpc, ok := actions[1].(*GrpcAction)
+	if !ok {
+		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
+	}
+	expectedStorePath := responseBodyStorePath + ".total_tokens"
+	if !strings.Contains(grpc.MessageBuilder, expectedStorePath) {
+		t.Errorf("commit message should reference sanitized store path %q, got:\n%s", expectedStorePath, grpc.MessageBuilder)
+	}
+	if strings.Contains(grpc.MessageBuilder, "total-tokens") {
+		t.Errorf("commit message must not contain the unsanitized punctuation-bearing key, got:\n%s", grpc.MessageBuilder)
+	}
+}
+
 func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 	specs := []ActionSpec{
 		{
@@ -1182,21 +1466,26 @@ func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 
 	bindings := []DataBinding{
 		{Domain: "metrics.labels", Field: "model", Expression: "responseBodyJSON('/model')"},
+		{Domain: "metrics.labels", Field: "prompt", Expression: "requestBodyJSON('/prompt')"},
 		{Domain: "metrics.labels", Field: "user", Expression: "auth.identity.userid"},
 	}
 
 	AttachBindings(specs, bindings)
 	actions := BuildActions(specs)
 
-	// Expect: store action + auth + check + report
-	if len(actions) != 4 {
-		t.Fatalf("expected 4 actions, got %d", len(actions))
+	// Both stores are used by Report and follow the request guards.
+	if len(actions) != 5 {
+		t.Fatalf("expected 5 actions, got %d", len(actions))
+	}
+	requestStore, ok := actions[2].(*StoreAction)
+	if !ok || requestStore.Path != requestBodyStorePath {
+		t.Fatalf("actions[2] = %v, want request body store", actions[2])
 	}
 
 	// Store action should contain body refs from report spec's ConditionalData and bindings
-	store, ok := actions[0].(*StoreAction)
+	store, ok := actions[3].(*StoreAction)
 	if !ok {
-		t.Fatalf("actions[0] type = %s, want store", actions[0].ActionType())
+		t.Fatalf("actions[3] type = %s, want store", actions[3].ActionType())
 	}
 	if !strings.Contains(store.Value, `"model": responseBodyJSON('/model')`) {
 		t.Errorf("store value should contain model field, got: %s", store.Value)
@@ -1206,9 +1495,9 @@ func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 	}
 
 	// Auth action: should have auth.identity.userid but NOT body ref bindings
-	authGrpc, ok := actions[1].(*GrpcAction)
+	authGrpc, ok := actions[0].(*GrpcAction)
 	if !ok {
-		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
+		t.Fatalf("actions[0] type = %s, want grpc", actions[0].ActionType())
 	}
 	if strings.Contains(authGrpc.MessageBuilder, "responseBodyJSON") {
 		t.Error("auth message should not contain responseBodyJSON")
@@ -1221,9 +1510,9 @@ func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 	}
 
 	// Check action: should have auth.identity.userid but NOT body ref bindings
-	checkGrpc, ok := actions[2].(*GrpcAction)
+	checkGrpc, ok := actions[1].(*GrpcAction)
 	if !ok {
-		t.Fatalf("actions[2] type = %s, want grpc", actions[2].ActionType())
+		t.Fatalf("actions[1] type = %s, want grpc", actions[1].ActionType())
 	}
 	if strings.Contains(checkGrpc.MessageBuilder, "responseBodyJSON") {
 		t.Error("check message should not contain responseBodyJSON")
@@ -1236,9 +1525,9 @@ func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 	}
 
 	// Report action: should have both auth and body store path bindings
-	reportGrpc, ok := actions[3].(*GrpcAction)
+	reportGrpc, ok := actions[4].(*GrpcAction)
 	if !ok {
-		t.Fatalf("actions[3] type = %s, want grpc", actions[3].ActionType())
+		t.Fatalf("actions[4] type = %s, want grpc", actions[4].ActionType())
 	}
 	if strings.Contains(reportGrpc.MessageBuilder, "responseBodyJSON") {
 		t.Error("report message should not contain responseBodyJSON after replacement")
@@ -1248,6 +1537,9 @@ func TestAttachBindingsThenBuildActions_FullPipeline(t *testing.T) {
 	}
 	if !strings.Contains(reportGrpc.MessageBuilder, "kuadrant.internal.response.body.model") {
 		t.Errorf("report message should reference store path for model")
+	}
+	if !strings.Contains(reportGrpc.MessageBuilder, requestBodyStorePath+".prompt") {
+		t.Error("report message should reference store path for prompt")
 	}
 	if !strings.Contains(reportGrpc.MessageBuilder, "auth.identity.userid") {
 		t.Error("report message should contain auth binding")
@@ -1329,6 +1621,43 @@ func TestAttachBindings_NoAuth(t *testing.T) {
 	}
 }
 
+func TestAttachBindings_LoggingFieldsOnlyAttachToAuth(t *testing.T) {
+	specs := []ActionSpec{
+		{ServiceName: RateLimitServiceName, Scope: "pre-auth-rl"},
+		{ServiceName: AuthServiceName, Scope: "auth"},
+		{ServiceName: RateLimitCheckServiceName, Scope: "post-auth-rl"},
+	}
+	bindings := []DataBinding{
+		{Domain: "metrics.labels", Field: "model", Expression: "request.host"},
+		{Domain: "logging.fields", Field: "client_identity", Expression: "auth.identity.sub"},
+	}
+
+	AttachBindings(specs, bindings)
+
+	if len(specs[0].Bindings) != 1 || specs[0].Bindings[0].Domain != "metrics.labels" {
+		t.Errorf("pre-auth rate limit bindings = %#v, want only metrics binding", specs[0].Bindings)
+	}
+	if len(specs[1].Bindings) != 2 {
+		t.Errorf("auth bindings = %#v, want metrics and logging bindings", specs[1].Bindings)
+	}
+	if len(specs[2].Bindings) != 1 || specs[2].Bindings[0].Domain != "metrics.labels" {
+		t.Errorf("post-auth rate limit bindings = %#v, want only metrics binding", specs[2].Bindings)
+	}
+}
+
+func TestAttachBindings_LoggingFieldsWithoutAuth(t *testing.T) {
+	specs := []ActionSpec{{ServiceName: RateLimitServiceName, Scope: "rl"}}
+	bindings := []DataBinding{
+		{Domain: "logging.fields", Field: "request_path", Expression: "request.path"},
+	}
+
+	AttachBindings(specs, bindings)
+
+	if len(specs[0].Bindings) != 0 {
+		t.Errorf("rate limit bindings = %#v, want no logging bindings", specs[0].Bindings)
+	}
+}
+
 func TestAttachBindings_NoBindings(t *testing.T) {
 	specs := []ActionSpec{
 		{ServiceName: AuthServiceName, Scope: "my-auth"},
@@ -1341,5 +1670,159 @@ func TestAttachBindings_NoBindings(t *testing.T) {
 		if len(spec.Bindings) != 0 {
 			t.Errorf("specs[%d]: expected 0 bindings, got %d", i, len(spec.Bindings))
 		}
+	}
+}
+
+func TestBuildMetadataContext_LoggingFieldsDomain(t *testing.T) {
+	bindings := []DataBinding{
+		{Domain: "logging.fields", Field: "client_identity", Expression: "auth.identity.sub"},
+		{Domain: "logging.fields", Field: "request_path", Expression: "request.path"},
+	}
+
+	metadata := buildMetadataContext(bindings)
+
+	if len(metadata.FilterMetadata) != 1 {
+		t.Fatalf("expected 1 filter_metadata entry, got %d", len(metadata.FilterMetadata))
+	}
+
+	entry := metadata.FilterMetadata[0]
+	if entry.Domain != "io.kuadrant.logging.fields" {
+		t.Errorf("domain = %q, want %q", entry.Domain, "io.kuadrant.logging.fields")
+	}
+	if len(entry.Fields) != 2 {
+		t.Fatalf("expected 2 fields, got %d", len(entry.Fields))
+	}
+
+	fieldMap := make(map[string]string, len(entry.Fields))
+	for _, f := range entry.Fields {
+		fieldMap[f.Key] = f.Expression
+	}
+
+	if v, ok := fieldMap["client_identity"]; !ok || v != "auth.identity.sub" {
+		t.Errorf("client_identity field = %q (present=%v), want %q", v, ok, "auth.identity.sub")
+	}
+	if v, ok := fieldMap["request_path"]; !ok || v != "request.path" {
+		t.Errorf("request_path field = %q (present=%v), want %q", v, ok, "request.path")
+	}
+}
+
+func TestBuildMetadataContext_MixedMetricsAndLogging(t *testing.T) {
+	bindings := []DataBinding{
+		{Domain: "metrics.labels", Field: "model", Expression: "responseBodyJSON('/model')"},
+		{Domain: "logging.fields", Field: "client_identity", Expression: "auth.identity.sub"},
+		{Domain: "metrics.labels", Field: "user", Expression: "auth.identity.userid"},
+		{Domain: "logging.fields", Field: "model", Expression: "request.host"},
+	}
+
+	metadata := buildMetadataContext(bindings)
+
+	if len(metadata.FilterMetadata) != 2 {
+		t.Fatalf("expected 2 filter_metadata entries, got %d", len(metadata.FilterMetadata))
+	}
+
+	domainEntries := make(map[string][]MetadataFieldCEL, len(metadata.FilterMetadata))
+	for _, e := range metadata.FilterMetadata {
+		domainEntries[e.Domain] = e.Fields
+	}
+
+	loggingFields, ok := domainEntries["io.kuadrant.logging.fields"]
+	if !ok {
+		t.Fatal("missing io.kuadrant.logging.fields entry")
+	}
+	if len(loggingFields) != 2 {
+		t.Errorf("io.kuadrant.logging.fields: expected 2 fields, got %d", len(loggingFields))
+	}
+
+	metricsFields, ok := domainEntries["io.kuadrant.metrics.labels"]
+	if !ok {
+		t.Fatal("missing io.kuadrant.metrics.labels entry")
+	}
+	if len(metricsFields) != 2 {
+		t.Errorf("io.kuadrant.metrics.labels: expected 2 fields, got %d", len(metricsFields))
+	}
+
+	// Entries should be sorted by domain
+	if metadata.FilterMetadata[0].Domain != "io.kuadrant.logging.fields" {
+		t.Errorf("entries[0].Domain = %q, want io.kuadrant.logging.fields (alphabetical sort)", metadata.FilterMetadata[0].Domain)
+	}
+	if metadata.FilterMetadata[1].Domain != "io.kuadrant.metrics.labels" {
+		t.Errorf("entries[1].Domain = %q, want io.kuadrant.metrics.labels (alphabetical sort)", metadata.FilterMetadata[1].Domain)
+	}
+}
+
+func TestEquivalentBodyRefSpellings(t *testing.T) {
+	for _, tc := range []struct{ name, first, second, third, service string }{
+		{"request", `requestBodyJSON("/model")`, `requestBodyJSON('/model')`, `requestBodyJSON( "/model" )`, RateLimitReserveServiceName},
+		{"response", `responseBodyJSON("/model")`, `responseBodyJSON('/model')`, `responseBodyJSON( "/model" )`, RateLimitCommitServiceName},
+		{"pointer list", `responseBodyJSON(["/model", "/fallback"], "string")`, `responseBodyJSON(['/model','/fallback'], "string")`, `responseBodyJSON( ["/model", "/fallback"], "string" )`, RateLimitReportServiceName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bindings := []DataBinding{{Domain: "metrics.labels", Field: "a", Expression: tc.first}, {Domain: "metrics.labels", Field: "b", Expression: tc.second}}
+			var baseline string
+			for _, reverse := range []bool{false, true} {
+				spec := ActionSpec{ServiceName: tc.service, Scope: "scope", Bindings: slices.Clone(bindings),
+					ConditionalData: []ConditionalData{{Data: []DataType{{Value: &Expression{ExpressionItem: ExpressionItem{Key: "counter", Value: tc.third}}}}}},
+					Reservation:     &ReservationSpec{ID: "id", ActualAmount: tc.second},
+				}
+				if reverse {
+					slices.Reverse(spec.Bindings)
+				}
+				before, _ := json.Marshal(spec)
+				actions := BuildActions([]ActionSpec{spec})
+				if len(actions) != 2 {
+					t.Fatalf("got %d actions, want one extraction and one service call", len(actions))
+				}
+				store, ok := actions[0].(*StoreAction)
+				if !ok {
+					t.Fatalf("first action is %T, want body extraction", actions[0])
+				}
+				if strings.Count(store.Value, "BodyJSON(") != 1 {
+					t.Fatalf("want exactly one extraction, got %s", store.Value)
+				}
+				service, err := json.Marshal(actions[1])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(service), "BodyJSON(") {
+					t.Fatalf("body reference was not replaced: %s", service)
+				}
+				if !strings.Contains(string(service), "kuadrant.internal.") {
+					t.Fatalf("service does not use extracted data: %s", service)
+				}
+				after, _ := json.Marshal(spec)
+				if string(before) != string(after) {
+					t.Fatal("BuildActions mutated caller-owned specs")
+				}
+				data, err := json.Marshal(actions)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if baseline == "" {
+					baseline = string(data)
+				} else if baseline != string(data) {
+					t.Fatal("binding order changed body extraction or replacement")
+				}
+			}
+		})
+	}
+}
+
+func TestBindingDescriptorsCanonicalOrder(t *testing.T) {
+	bindings := []DataBinding{
+		{Domain: "metrics.labels", Field: "z", Expression: `"last"`},
+		{Domain: "custom", Field: "a", Expression: `"second"`},
+		{Domain: "custom", Field: "a", Expression: `"first"`},
+	}
+	before := slices.Clone(bindings)
+	want := []DescriptorEntryCEL{
+		{Key: "custom.a", ValueCEL: `string("first")`},
+		{Key: "custom.a", ValueCEL: `string("second")`},
+		{Key: "z", ValueCEL: `string("last")`},
+	}
+	if got := bindingsToDescriptor(bindings); !reflect.DeepEqual(got.Entries, want) {
+		t.Fatalf("got %#v, want %#v", got.Entries, want)
+	}
+	if !reflect.DeepEqual(bindings, before) {
+		t.Fatal("descriptor rendering reordered the caller's bindings")
 	}
 }

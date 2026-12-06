@@ -29,8 +29,8 @@ import (
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 
-// TelemetryPolicy enables custom metric labelling for Kuadrant data plane resources
-// through the use of dynamically evaluated CEL expressions.
+// TelemetryPolicy enables custom metric labelling and log field enrichment for
+// Kuadrant data plane resources through the use of dynamically evaluated CEL expressions.
 type TelemetryPolicy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -39,6 +39,7 @@ type TelemetryPolicy struct {
 	Status TelemetryPolicyStatus `json:"status,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="has(self.metrics) || has(self.logging)",message="At least one of spec.metrics or spec.logging must be defined"
 type TelemetryPolicySpec struct {
 	// Reference to the object to which this policy applies.
 	// +kubebuilder:validation:XValidation:rule="self.group == 'gateway.networking.k8s.io'",message="Invalid targetRef.group. The only supported value is 'gateway.networking.k8s.io'"
@@ -46,7 +47,12 @@ type TelemetryPolicySpec struct {
 	TargetRef gatewayapiv1alpha2.LocalPolicyTargetReferenceWithSectionName `json:"targetRef"`
 
 	// Metrics holds the telemetry metrics configuration
-	Metrics MetricsSpec `json:"metrics"`
+	// +optional
+	Metrics *MetricsSpec `json:"metrics,omitempty"`
+
+	// Logging holds the telemetry logging configuration
+	// +optional
+	Logging *LoggingSpec `json:"logging,omitempty"`
 }
 
 func (p *TelemetryPolicy) GetName() string {
@@ -72,9 +78,34 @@ type MetricsSpec struct {
 // MetricsConfig defines reusable metrics configuration that can be applied to different metric types
 type MetricsConfig struct {
 	// Labels to add to metrics, where keys are label names and values are CEL expressions.
-	// Only labels whose CEL expressions resolve successfully will be included.
+	// On the authorization action, expressions referencing `auth.*` are evaluated in the auth
+	// provider and unresolved metric labels are omitted. Any other CEL evaluation failure,
+	// including an `auth.*` expression on a rate-limit action, follows the failure mode of the
+	// corresponding protection service.
+	// If missing values are expected, guard against them, for example:
+	// `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
 	// +kubebuilder:validation:MinProperties=1
 	Labels map[string]string `json:"labels"`
+}
+
+// LoggingSpec defines the configuration for telemetry logging
+type LoggingSpec struct {
+	// Default logging configuration that applies to all requests
+	Default LoggingConfig `json:"default"`
+}
+
+// LoggingConfig defines reusable logging configuration
+type LoggingConfig struct {
+	// Fields to add to auth decision log records, where keys are field names and values are
+	// CEL expressions referencing well-known attributes (e.g. auth.identity.sub).
+	// Expressions referencing `auth.*` are evaluated in the auth provider; unresolved
+	// logging fields are omitted. Other CEL evaluation failures follow the failure mode
+	// of the corresponding protection service.
+	// If missing values are expected, guard against them, for example:
+	// `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
+	// +kubebuilder:validation:MinProperties=1
+	// +kubebuilder:validation:XValidation:rule="self.all(k, !k.contains('.'))",message="field names must not contain periods"
+	Fields map[string]string `json:"fields"`
 }
 
 // TelemetryPolicyStatus defines the observed state of TelemetryPolicy

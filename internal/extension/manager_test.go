@@ -4,12 +4,14 @@ package extension
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -22,6 +24,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 
 	extpb "github.com/kuadrant/kuadrant-operator/pkg/extension/grpc/v1"
+	"github.com/kuadrant/kuadrant-operator/pkg/extension/protocol"
 )
 
 func successReflectionFetcher(_ context.Context, _, serviceName, methodName string) (*descriptorpb.FileDescriptorSet, error) {
@@ -144,7 +147,9 @@ func validRequest() *extpb.RegisterActionMethodRequest {
 func TestHandshake_MissingPolicyKind(t *testing.T) {
 	svc := newTestExtensionService()
 
-	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{})
+	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version: protocol.Version,
+	})
 	if err != nil {
 		t.Fatalf("expected no gRPC error, got: %v", err)
 	}
@@ -154,6 +159,101 @@ func TestHandshake_MissingPolicyKind(t *testing.T) {
 	if resp.Reason != "policy_kind is required" {
 		t.Fatalf("expected reason %q, got %q", "policy_kind is required", resp.Reason)
 	}
+	if resp.Rejection != extpb.HandshakeRejection_HANDSHAKE_REJECTION_INVALID_REQUEST {
+		t.Fatalf("expected INVALID_REQUEST rejection, got %v", resp.Rejection)
+	}
+}
+
+func TestHandshake_IncompatibleVersion(t *testing.T) {
+	testCases := []struct {
+		name    string
+		version string
+	}{
+		{"empty", ""},
+		{"unparseable", "invalid"},
+		{"partial", "0.1"},
+		{"out of band", semver.MustParse(protocol.Version).IncMajor().String()},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestExtensionService()
+			cred := validCredential()
+			svc.sessionStore.SetCredential("test-ext", cred)
+
+			resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+				Version:    tc.version,
+				Token:      cred,
+				PolicyKind: "TestPolicy",
+			})
+			if err != nil {
+				t.Fatalf("expected no gRPC error, got: %v", err)
+			}
+			if resp.Accepted {
+				t.Fatalf("expected handshake to be rejected for version %q", tc.version)
+			}
+			if resp.Rejection != extpb.HandshakeRejection_HANDSHAKE_REJECTION_INCOMPATIBLE_VERSION {
+				t.Fatalf("expected INCOMPATIBLE_VERSION rejection, got %v", resp.Rejection)
+			}
+			if resp.Version != protocol.Version {
+				t.Fatalf("expected operator version %q in rejection, got %q", protocol.Version, resp.Version)
+			}
+			if resp.SessionToken != "" {
+				t.Fatal("expected no session token on a rejected handshake")
+			}
+		})
+	}
+}
+
+func TestHandshake_VersionCheckPrecedesPruning(t *testing.T) {
+	svc := newTestExtensionService()
+	cred := validCredential()
+	svc.sessionStore.SetCredential("test-ext", cred)
+	policyID := ResourceID{Kind: "TestPolicy", Namespace: "default", Name: "keep-me"}
+	svc.registeredData.Set(policyID, "targetRef1", extpb.Domain_DOMAIN_AUTH, "binding1", DataProviderEntry{
+		Binding:    "binding1",
+		Expression: "test",
+	})
+
+	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:       "9.9.9",
+		Token:         cred,
+		PolicyKind:    "TestPolicy",
+		OwnedPolicies: []*extpb.Metadata{},
+	})
+	if err != nil {
+		t.Fatalf("expected no gRPC error, got: %v", err)
+	}
+	if resp.Accepted {
+		t.Fatal("expected handshake to be rejected for an incompatible version")
+	}
+	if !svc.registeredData.Exists(policyID, "targetRef1", extpb.Domain_DOMAIN_AUTH, "binding1") {
+		t.Fatal("expected registered data to survive a version-rejected handshake")
+	}
+}
+
+func TestHandshake_CompatibleWithinBand(t *testing.T) {
+	svc := newTestExtensionService()
+	cred := validCredential()
+	svc.sessionStore.SetCredential("test-ext", cred)
+
+	current := semver.MustParse(protocol.Version)
+	peer := current.IncPatch()
+
+	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    peer.String(),
+		Token:      cred,
+		PolicyKind: "TestPolicy",
+	})
+	if err != nil {
+		t.Fatalf("expected no gRPC error, got: %v", err)
+	}
+	if !resp.Accepted {
+		t.Fatalf("expected patch-level skew %q to be accepted, got reason: %s", peer.String(), resp.Reason)
+	}
+	if resp.Version != protocol.Version {
+		t.Fatalf("expected operator version %q in response, got %q", protocol.Version, resp.Version)
+	}
 }
 
 func TestHandshake_Builtin_Success(t *testing.T) {
@@ -162,7 +262,7 @@ func TestHandshake_Builtin_Success(t *testing.T) {
 	svc.sessionStore.SetCredential("test-ext", cred)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
-		Version:    "1.0.0",
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 	})
@@ -185,6 +285,7 @@ func TestHandshake_Standalone_Success(t *testing.T) {
 	)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -207,6 +308,7 @@ func TestHandshake_Standalone_Unauthorized(t *testing.T) {
 	)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -234,6 +336,7 @@ func TestHandshake_Standalone_AuthorizedByGroup(t *testing.T) {
 	)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -261,6 +364,7 @@ func TestHandshake_Standalone_RejectedWhenGroupMissing(t *testing.T) {
 	)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -276,6 +380,7 @@ func TestHandshake_UnauthenticatedToken_GenericReason(t *testing.T) {
 	svc := newTestExtensionService()
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("bogus-token"),
 		PolicyKind: "TestPolicy",
 	})
@@ -300,6 +405,7 @@ func TestHandshake_WarmupGate_RejectsStandaloneDuringWarmup(t *testing.T) {
 	svc.sessionStore.BeginWarmup([]string{"builtin"}, time.Minute)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -325,6 +431,7 @@ func TestHandshake_WarmupGate_AllowsStandaloneAfterBuiltinRegisters(t *testing.T
 	svc.sessionStore.BeginWarmup([]string{"builtin"}, time.Minute)
 
 	builtinResp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      builtinCred,
 		PolicyKind: "BuiltinPolicy",
 	})
@@ -336,6 +443,7 @@ func TestHandshake_WarmupGate_AllowsStandaloneAfterBuiltinRegisters(t *testing.T
 	}
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      []byte("standalone-service-account-token"),
 		PolicyKind: "StandalonePolicy",
 	})
@@ -593,6 +701,226 @@ func TestRegisterActionMethod_InvalidMethod(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "method \"NonExistentMethod\" not found") {
 		t.Errorf("Expected error message about method not found, got: %v", err)
+	}
+}
+
+func TestPruneMutators_RetainsCurrentPolicyBindings(t *testing.T) {
+	svc := newTestExtensionService()
+	currentTarget := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "current-route", "default")
+	policy := testPolicy("TelemetryPolicy", "default", "telemetry", currentTarget)
+	policyID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "telemetry"}
+	currentLocator := createLocatorFromProtobuf(currentTarget)
+	oldLocator := createLocatorFromProtobuf(testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "old-route", "default"))
+
+	// A target reference removed from the policy must be pruned even when the
+	// surviving binding has the same domain and name.
+	svc.registeredData.Set(policyID, oldLocator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path", DataProviderEntry{Policy: policyID, Binding: "logging.fields.path", Expression: "request.path"})
+	for _, binding := range []string{"logging.fields.path", "logging.fields.authorization"} {
+		_, err := svc.RegisterMutator(context.Background(), &extpb.RegisterMutatorRequest{
+			Policy: policy, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: binding, Expression: "request.path",
+		})
+		if err != nil {
+			t.Fatalf("failed to register %q: %v", binding, err)
+		}
+	}
+
+	_, err := svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{
+		Policy:   policy,
+		Bindings: []*extpb.MutatorBinding{{TargetRef: currentTarget, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.path"}},
+	})
+	if err != nil {
+		t.Fatalf("PruneMutators returned an error: %v", err)
+	}
+	if !svc.registeredData.Exists(policyID, currentLocator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path") {
+		t.Fatal("expected current binding to remain")
+	}
+	if svc.registeredData.Exists(policyID, currentLocator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.authorization") {
+		t.Fatal("expected removed binding to be pruned")
+	}
+	if svc.registeredData.Exists(policyID, oldLocator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path") {
+		t.Fatal("expected removed target reference binding to be pruned")
+	}
+}
+
+func TestPruneMutators_RetainsExactTargetBindingAssociations(t *testing.T) {
+	svc := newTestExtensionService()
+	firstTarget := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "first-route", "default")
+	secondTarget := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "second-route", "default")
+	policyID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "telemetry"}
+	firstPolicy := testPolicy("TelemetryPolicy", "default", "telemetry", firstTarget)
+	secondPolicy := testPolicy("TelemetryPolicy", "default", "telemetry", secondTarget)
+
+	for _, request := range []*extpb.RegisterMutatorRequest{
+		{Policy: firstPolicy, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.first", Expression: "request.first"},
+		{Policy: secondPolicy, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.second", Expression: "request.second"},
+	} {
+		if _, err := svc.RegisterMutator(context.Background(), request); err != nil {
+			t.Fatalf("failed to register mutator: %v", err)
+		}
+	}
+	for _, entry := range []struct {
+		target  *extpb.TargetRef
+		binding string
+	}{
+		{firstTarget, "logging.fields.second"},
+		{secondTarget, "logging.fields.first"},
+	} {
+		svc.registeredData.Set(policyID, createLocatorFromProtobuf(entry.target), extpb.Domain_DOMAIN_REQUEST, entry.binding, DataProviderEntry{Policy: policyID, Binding: entry.binding})
+	}
+
+	_, err := svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{
+		Policy: testPolicy("TelemetryPolicy", "default", "telemetry"),
+		Bindings: []*extpb.MutatorBinding{
+			{TargetRef: firstTarget, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.first"},
+			{TargetRef: secondTarget, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.second"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PruneMutators returned an error: %v", err)
+	}
+	for _, entry := range []struct {
+		target  *extpb.TargetRef
+		binding string
+		want    bool
+	}{
+		{firstTarget, "logging.fields.first", true},
+		{secondTarget, "logging.fields.second", true},
+		{firstTarget, "logging.fields.second", false},
+		{secondTarget, "logging.fields.first", false},
+	} {
+		got := svc.registeredData.Exists(policyID, createLocatorFromProtobuf(entry.target), extpb.Domain_DOMAIN_REQUEST, entry.binding)
+		if got != entry.want {
+			t.Errorf("mutator %q for %s exists=%v, want %v", entry.binding, entry.target.Name, got, entry.want)
+		}
+	}
+}
+
+func TestPruneMutators_EmptySetRemovesAllPolicyMutators(t *testing.T) {
+	svc := newTestExtensionService()
+	target := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "route", "default")
+	policy := testPolicy("TelemetryPolicy", "default", "telemetry", target)
+	policyID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "telemetry"}
+	locator := createLocatorFromProtobuf(target)
+
+	_, err := svc.RegisterMutator(context.Background(), &extpb.RegisterMutatorRequest{
+		Policy: policy, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.path", Expression: "request.path",
+	})
+	if err != nil {
+		t.Fatalf("failed to register mutator: %v", err)
+	}
+	_, err = svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{Policy: policy})
+	if err != nil {
+		t.Fatalf("PruneMutators returned an error: %v", err)
+	}
+	if svc.registeredData.Exists(policyID, locator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path") {
+		t.Fatal("expected empty retain set to remove all policy mutators")
+	}
+}
+
+func TestPruneMutators_RejectsIncompleteTargetReference(t *testing.T) {
+	svc := newTestExtensionService()
+	policy := testPolicy("TelemetryPolicy", "default", "telemetry")
+
+	_, err := svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{
+		Policy:   policy,
+		Bindings: []*extpb.MutatorBinding{{TargetRef: &extpb.TargetRef{Name: "route"}, Domain: extpb.Domain_DOMAIN_REQUEST, Binding: "logging.fields.path"}},
+	})
+	if err == nil {
+		t.Fatal("expected incomplete target reference to be rejected")
+	}
+	if !strings.Contains(err.Error(), "target reference kind and name") {
+		t.Fatalf("expected target reference validation error, got %v", err)
+	}
+}
+
+func TestPruneMutators_RetriesFailedChangeNotification(t *testing.T) {
+	svc := newTestExtensionService()
+	target := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "route", "default")
+	policy := testPolicy("TelemetryPolicy", "default", "telemetry", target)
+	policyID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "telemetry"}
+	locator := createLocatorFromProtobuf(target)
+
+	svc.registeredData.Set(policyID, locator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path", DataProviderEntry{Policy: policyID, Binding: "logging.fields.path", Expression: "request.path"})
+
+	notificationAttempts := 0
+	svc.changeNotifier = func(string) error {
+		notificationAttempts++
+		if notificationAttempts == 1 {
+			return errors.New("notifier unavailable")
+		}
+		return nil
+	}
+
+	request := &extpb.PruneMutatorsRequest{Policy: policy}
+	if _, err := svc.PruneMutators(context.Background(), request); err == nil {
+		t.Fatal("expected failed change notification")
+	}
+	if svc.registeredData.Exists(policyID, locator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path") {
+		t.Fatal("expected stale mutator to be pruned before notification")
+	}
+
+	if _, err := svc.PruneMutators(context.Background(), request); err != nil {
+		t.Fatalf("expected pending notification retry to succeed, got %v", err)
+	}
+	if notificationAttempts != 2 {
+		t.Fatalf("expected two notification attempts, got %d", notificationAttempts)
+	}
+
+	if _, err := svc.PruneMutators(context.Background(), request); err != nil {
+		t.Fatalf("expected no error after notification succeeds, got %v", err)
+	}
+	if notificationAttempts != 2 {
+		t.Fatalf("expected no further notification after success, got %d attempts", notificationAttempts)
+	}
+}
+
+func TestPruneMutators_DoesNotBlockOtherPoliciesDuringNotification(t *testing.T) {
+	svc := newTestExtensionService()
+	target := testTargetRef("gateway.networking.k8s.io", "HTTPRoute", "route", "default")
+	firstPolicy := testPolicy("TelemetryPolicy", "default", "first", target)
+	secondPolicy := testPolicy("TelemetryPolicy", "default", "second", target)
+	firstID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "first"}
+	secondID := ResourceID{Kind: "TelemetryPolicy", Namespace: "default", Name: "second"}
+	locator := createLocatorFromProtobuf(target)
+
+	svc.registeredData.Set(firstID, locator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path", DataProviderEntry{Policy: firstID, Binding: "logging.fields.path", Expression: "request.path"})
+	svc.registeredData.Set(secondID, locator, extpb.Domain_DOMAIN_REQUEST, "logging.fields.path", DataProviderEntry{Policy: secondID, Binding: "logging.fields.path", Expression: "request.path"})
+
+	firstNotificationStarted := make(chan struct{})
+	releaseFirstNotification := make(chan struct{})
+	svc.changeNotifier = func(reason string) error {
+		if strings.Contains(reason, "policy default/first") {
+			close(firstNotificationStarted)
+			<-releaseFirstNotification
+		}
+		return nil
+	}
+
+	firstResult := make(chan error, 1)
+	go func() {
+		_, err := svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{Policy: firstPolicy})
+		firstResult <- err
+	}()
+	<-firstNotificationStarted
+
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := svc.PruneMutators(context.Background(), &extpb.PruneMutatorsRequest{Policy: secondPolicy})
+		secondResult <- err
+	}()
+
+	select {
+	case err := <-secondResult:
+		if err != nil {
+			t.Fatalf("second policy prune returned an error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second policy prune was blocked by the first notification")
+	}
+
+	close(releaseFirstNotification)
+	if err := <-firstResult; err != nil {
+		t.Fatalf("first policy prune returned an error: %v", err)
 	}
 }
 
@@ -1876,6 +2204,7 @@ func TestHandshake_OwnedPolicies_KindMismatch(t *testing.T) {
 	svc.sessionStore.SetCredential("test-ext", cred)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{
@@ -1902,6 +2231,7 @@ func TestHandshake_OwnedPolicies_EmptyName(t *testing.T) {
 	svc.sessionStore.SetCredential("test-ext", cred)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{
@@ -1925,6 +2255,7 @@ func TestHandshake_OwnedPolicies_NilEntry(t *testing.T) {
 	svc.sessionStore.SetCredential("test-ext", cred)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{
@@ -1949,6 +2280,7 @@ func TestHandshake_OwnedPolicies_EmptyKind(t *testing.T) {
 	svc.sessionStore.SetCredential("test-ext", cred)
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{
@@ -1978,6 +2310,7 @@ func TestHandshake_OwnedPolicies_PrunesAll(t *testing.T) {
 	})
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:       protocol.Version,
 		Token:         cred,
 		PolicyKind:    "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{},
@@ -2010,6 +2343,7 @@ func TestHandshake_OwnedPolicies_PrunesSubset(t *testing.T) {
 	svc.registeredData.SetSubscription(staleID, "stale.expression", Subscription{PolicyKind: "TestPolicy"})
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:    protocol.Version,
 		Token:      cred,
 		PolicyKind: "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{
@@ -2052,6 +2386,7 @@ func TestHandshake_OwnedPolicies_DifferentKindUntouched(t *testing.T) {
 	svc.registeredData.SetSubscription(otherKindID, "other.expression", Subscription{PolicyKind: "OtherPolicy"})
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:       protocol.Version,
 		Token:         cred,
 		PolicyKind:    "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{},
@@ -2087,6 +2422,7 @@ func TestHandshake_OwnedPolicies_ChangeNotifierFires(t *testing.T) {
 	})
 
 	resp, err := svc.Handshake(context.Background(), &extpb.HandshakeRequest{
+		Version:       protocol.Version,
 		Token:         cred,
 		PolicyKind:    "TestPolicy",
 		OwnedPolicies: []*extpb.Metadata{},

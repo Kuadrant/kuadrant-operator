@@ -110,7 +110,11 @@ func (r *EnvoyGatewayExtensionReconciler) Reconcile(ctx context.Context, _ []con
 			wasmConfig.Services = lo.Assign(wasmConfig.Services, serviceBuilder.Build())
 		}
 
-		desiredEnvoyExtensionPolicy := buildEnvoyExtensionPolicyForGateway(gateway, wasmConfig, ProtectedRegistry, WASMFilterImageURL)
+		desiredEnvoyExtensionPolicy, err := buildEnvoyExtensionPolicyForGateway(gateway, wasmConfig, ProtectedRegistry, WASMFilterImageURL)
+		if err != nil {
+			logger.Error(err, "failed to build EnvoyExtensionPolicy; retaining last-known-good config", "gateway", gatewayKey.String())
+			continue
+		}
 
 		resource := r.client.Resource(kuadrantenvoygateway.EnvoyExtensionPoliciesResource).Namespace(desiredEnvoyExtensionPolicy.GetNamespace())
 
@@ -477,11 +481,12 @@ func (r *EnvoyGatewayExtensionReconciler) buildWasmConfigs(ctx context.Context, 
 		validatorBuilder := celvalidator.NewRootValidatorBuilder()
 
 		var specs []wasm.ActionSpec
+		effectiveTokenRateLimitPolicy, hasTokenRateLimit := effectiveTokenRateLimitPoliciesMap[pathID]
 
 		// auth
 		effectiveAuthPolicy, hasAuth := effectiveAuthPoliciesMap[pathID]
 		if hasAuth {
-			specs = append(specs, buildWasmActionSpecsForAuth(pathID, effectiveAuthPolicy)...)
+			specs = append(specs, buildWasmActionSpecsForAuth(pathID, effectiveAuthPolicy, hasTokenRateLimit)...)
 			validatorBuilder.PushPolicyBinding(celvalidator.AuthPolicyKind, celvalidator.AuthPolicyName, cel.AnyType)
 		}
 
@@ -498,8 +503,8 @@ func (r *EnvoyGatewayExtensionReconciler) buildWasmConfigs(ctx context.Context, 
 			if specsHaveAuthAccess(rlSpecs) {
 				specs = append(specs, rlSpecs...)
 			} else {
-				// pre auth rate limiting
-				if hasAuth {
+				// Finish infrastructure rate limiting before auth or token admission.
+				if hasAuth || hasTokenRateLimit {
 					for i := range rlSpecs {
 						rlSpecs[i].Execution = wasm.ExecutionSequential
 					}
@@ -509,8 +514,8 @@ func (r *EnvoyGatewayExtensionReconciler) buildWasmConfigs(ctx context.Context, 
 			validatorBuilder.PushPolicyBinding(celvalidator.RateLimitPolicyKind, celvalidator.RateLimitName, cel.AnyType)
 		}
 
-		if effectivePolicy, ok := effectiveTokenRateLimitPoliciesMap[pathID]; ok {
-			trlSpecs, err := buildWasmActionSpecsForTokenRateLimit(effectivePolicy, isTokenRateLimitPolicyAcceptedAndNotDeletedFunc(state), tokenRateLimitingMode)
+		if hasTokenRateLimit {
+			trlSpecs, err := buildWasmActionSpecsForTokenRateLimit(effectiveTokenRateLimitPolicy, isTokenRateLimitPolicyAcceptedAndNotDeletedFunc(state), tokenRateLimitingMode)
 			if err != nil {
 				logger.Error(err, "failed to build token rate limit action specs", "pathID", pathID)
 				pathSpan.RecordError(err)
@@ -518,17 +523,7 @@ func (r *EnvoyGatewayExtensionReconciler) buildWasmConfigs(ctx context.Context, 
 				pathSpan.End()
 				continue
 			}
-			if specsHaveAuthAccess(trlSpecs) {
-				specs = append(specs, trlSpecs...)
-			} else {
-				// pre auth rate limiting
-				if hasAuth {
-					for i := range trlSpecs {
-						trlSpecs[i].Execution = wasm.ExecutionSequential
-					}
-				}
-				specs = append(trlSpecs, specs...)
-			}
+			specs = append(specs, trlSpecs...)
 			validatorBuilder.PushPolicyBinding(celvalidator.TokenRateLimitPolicyKind, celvalidator.RateLimitName, cel.AnyType)
 		}
 
@@ -631,8 +626,10 @@ func (r *EnvoyGatewayExtensionReconciler) buildWasmConfigs(ctx context.Context, 
 	return wasmConfigs, observability, serviceBuilder, nil
 }
 
-// buildEnvoyExtensionPolicyForGateway builds a desired EnvoyExtensionPolicy custom resource for a given gateway and corresponding wasm config
-func buildEnvoyExtensionPolicyForGateway(gateway *machinery.Gateway, wasmConfig wasm.Config, protectedRegistry, imageURL string) *envoygatewayv1alpha1.EnvoyExtensionPolicy {
+// buildEnvoyExtensionPolicyForGateway builds a desired EnvoyExtensionPolicy custom resource for a given gateway and corresponding wasm config.
+// It returns an error (rather than nil) when the wasm config cannot be encoded, so the
+// caller can retain the last-known-good resource instead of dropping enforcement.
+func buildEnvoyExtensionPolicyForGateway(gateway *machinery.Gateway, wasmConfig wasm.Config, protectedRegistry, imageURL string) (*envoygatewayv1alpha1.EnvoyExtensionPolicy, error) {
 	envoyPolicy := &envoygatewayv1alpha1.EnvoyExtensionPolicy{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       kuadrantenvoygateway.EnvoyExtensionPolicyGroupKind.Kind,
@@ -665,6 +662,15 @@ func buildEnvoyExtensionPolicyForGateway(gateway *machinery.Gateway, wasmConfig 
 					},
 				},
 			},
+			// NOTE(#2351): on the Istio path we set vm_config.vm_id to the wasm
+			// content SHA so an in-place SHA change forces a new Envoy Wasm VM
+			// (vm_key = hash(vm_id, config, code)) and the gateway picks up the new
+			// module without a pod restart. The equivalent cannot be done here:
+			// EnvoyGateway's Wasm API exposes no vm_id field and derives it from the
+			// EnvoyExtensionPolicy identity (stable across upgrades), so a wasm-shim
+			// upgrade can leave the gateway running the old module until its Envoy
+			// listener is rebuilt (e.g. pod restart). Revisit once envoyproxy/gateway
+			// exposes vmID (envoyproxy/gateway#9954).
 			Wasm: []envoygatewayv1alpha1.Wasm{
 				{
 					Name:   ptr.To("kuadrant-wasm-shim"),
@@ -700,12 +706,12 @@ func buildEnvoyExtensionPolicyForGateway(gateway *machinery.Gateway, wasmConfig 
 	} else {
 		pluginConfigJSON, err := wasmConfig.ToJSON()
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("failed to encode wasm config: %w", err)
 		}
 		envoyPolicy.Spec.Wasm[0].Config = pluginConfigJSON
 	}
 
-	return envoyPolicy
+	return envoyPolicy, nil
 }
 
 func equalEnvoyExtensionPolicies(a, b *envoygatewayv1alpha1.EnvoyExtensionPolicy) bool {
@@ -727,6 +733,11 @@ func equalEnvoyExtensionPolicies(a, b *envoygatewayv1alpha1.EnvoyExtensionPolicy
 			}
 			bConfig, err := wasm.ConfigFromJSON(bWasm.Config)
 			if err != nil {
+				return false
+			}
+			// EqualTo ignores the envelope's maxDecompressedBytes; compare it
+			// explicitly so a change to the limit triggers an update.
+			if wasm.ConfigMaxDecompressedBytes(aWasm.Config.Raw) != wasm.ConfigMaxDecompressedBytes(bWasm.Config.Raw) {
 				return false
 			}
 			return aConfig != nil && bConfig != nil && aConfig.EqualTo(bConfig)

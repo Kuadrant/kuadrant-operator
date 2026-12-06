@@ -63,7 +63,13 @@ func AuthClusterName(gatewayName string) string {
 }
 
 func authClusterPatch(host string, port int, mTLS bool) map[string]any {
-	return buildClusterPatch(kuadrant.KuadrantAuthClusterName, host, port, mTLS)
+	patch := buildClusterPatch(kuadrant.KuadrantAuthClusterName, host, port, mTLS)
+	// Authorino is a pure gRPC service. Outlier detection ejects pod IPs that
+	// accumulate consecutive gateway failures (gRPC UNAVAILABLE / connection errors)
+	// between DNS refresh cycles, reducing the window where traffic is routed to a
+	// dead pod after a rolling update or restart.
+	patch["outlier_detection"] = grpcOutlierDetection()
+	return patch
 }
 
 type authorinoServiceInfo struct {
@@ -89,14 +95,20 @@ func AuthConfigNameForPath(pathID string) string {
 	return hex.EncodeToString(hash[:])
 }
 
-func buildWasmActionSpecsForAuth(pathID string, effectivePolicy EffectiveAuthPolicy) []wasm.ActionSpec {
+func buildWasmActionSpecsForAuth(pathID string, effectivePolicy EffectiveAuthPolicy, hasTokenRateLimit bool) []wasm.ActionSpec {
 	spec := effectivePolicy.Spec.Spec.Proper()
+
+	var execution wasm.ExecutionMode
+	if hasTokenRateLimit {
+		execution = wasm.ExecutionSequential
+	}
 
 	return []wasm.ActionSpec{{
 		ServiceName: wasm.AuthServiceName,
 		Scope:       AuthConfigNameForPath(pathID),
 		Predicates:  spec.Predicates.Into(),
 		Sources:     effectivePolicy.SourcePolicies,
+		Execution:   execution,
 	}}
 }
 

@@ -88,7 +88,7 @@ func defaultWasmServices(logger logr.Logger) map[string]wasm.Service {
 	}
 }
 
-var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
+var _ = Describe("Rate Limiting EnvoyFilter controller", Labels{"istio"}, func() {
 	const (
 		testTimeOut       = NodeTimeout(3 * time.Minute)
 		beforeEachTimeOut = NodeTimeout(1 * time.Minute)
@@ -218,7 +218,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 							Hostnames: []string{"*.example.com"},
 							Predicates: []string{
 								"request.method == 'GET'",
-								"request.url_path.startsWith('/toy')",
+								"request.url_path.startsWith(\"/toy\")",
 							},
 						},
 						Actions: []wasm.Action{
@@ -618,7 +618,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.Name).To(Equal(wasm.ActionSetNameForPath(pathID, 0, "*.toystore.acme.com")))
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"*.toystore.acme.com"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
-				"request.url_path == '/assets'",
+				"request.url_path == \"/assets\"",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -630,7 +630,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"*.toystore.acme.com"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
 				"request.method == 'GET'",
-				"request.url_path.startsWith('/toys')",
+				"request.url_path.startsWith(\"/toys\")",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -642,7 +642,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"*.toystore.acme.com"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
 				"request.method == 'POST'",
-				"request.url_path.startsWith('/toys')",
+				"request.url_path.startsWith(\"/toys\")",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -653,7 +653,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.Name).To(Equal(wasm.ActionSetNameForPath(pathID, 0, "api.toystore.io")))
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"api.toystore.io"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
-				"request.url_path == '/assets'",
+				"request.url_path == \"/assets\"",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -665,7 +665,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"api.toystore.io"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
 				"request.method == 'GET'",
-				"request.url_path.startsWith('/toys')",
+				"request.url_path.startsWith(\"/toys\")",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -677,7 +677,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 			Expect(actionSet.RouteRuleConditions.Hostnames).To(Equal([]string{"api.toystore.io"}))
 			Expect(actionSet.RouteRuleConditions.Predicates).To(ContainElements(
 				"request.method == 'POST'",
-				"request.url_path.startsWith('/toys')",
+				"request.url_path.startsWith(\"/toys\")",
 			))
 			Expect(actionSet.Actions).To(HaveLen(2))
 			Expect(actionSet.Actions[1].EqualTo(expectedRLAction)).To(BeTrue())
@@ -753,7 +753,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 							Hostnames: []string{"*.example.com"},
 							Predicates: []string{
 								"request.method == 'GET'",
-								"request.url_path.startsWith('/toy')",
+								"request.url_path.startsWith(\"/toy\")",
 							},
 						},
 						Actions: []wasm.Action{
@@ -975,7 +975,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/toy')",
+									"request.url_path.startsWith(\"/toy\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1180,7 +1180,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/toy')",
+									"request.url_path.startsWith(\"/toy\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1303,7 +1303,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/toy')",
+									"request.url_path.startsWith(\"/toy\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1500,7 +1500,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.a.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeA')",
+									"request.url_path.startsWith(\"/routeA\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1586,7 +1586,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.b.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeB')",
+									"request.url_path.startsWith(\"/routeB\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1758,7 +1758,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.a.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeA')",
+									"request.url_path.startsWith(\"/routeA\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -1862,7 +1862,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.a.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeA')",
+									"request.url_path.startsWith(\"/routeA\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -2070,7 +2070,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.a.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeA')",
+									"request.url_path.startsWith(\"/routeA\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -2171,7 +2171,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.a.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeA')",
+									"request.url_path.startsWith(\"/routeA\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -2202,7 +2202,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 								Hostnames: []string{"*.b.example.com"},
 								Predicates: []string{
 									"request.method == 'GET'",
-									"request.url_path.startsWith('/routeB')",
+									"request.url_path.startsWith(\"/routeB\")",
 								},
 							},
 							Actions: []wasm.Action{
@@ -2338,7 +2338,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 							Hostnames: []string{gwHostname},
 							Predicates: []string{
 								"request.method == 'GET'",
-								"request.url_path.startsWith('/toy')",
+								"request.url_path.startsWith(\"/toy\")",
 							},
 						},
 						Actions: []wasm.Action{
@@ -2411,7 +2411,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 							Hostnames: []string{hostname},
 							Predicates: []string{
 								"request.method == 'GET'",
-								"request.url_path.startsWith('/toy')",
+								"request.url_path.startsWith(\"/toy\")",
 							},
 						},
 						Actions: []wasm.Action{
@@ -2578,7 +2578,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 
 		}, testTimeOut)
 
-		It("WasmPlugin config includes source policy locators for AuthPolicy with merge strategy", func(ctx SpecContext) {
+		It("WasmPlugin config includes source policy locators for AuthPolicy with merge strategy", Labels{"authpolicy"}, func(ctx SpecContext) {
 			// create httproute
 			httpRoute := tests.BuildBasicHttpRoute(routeName, TestGatewayName, testNamespace, []string{"*.example.com"})
 			Expect(testClient().Create(ctx, httpRoute)).To(Succeed())
@@ -2707,7 +2707,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 
 		}, testTimeOut)
 
-		It("WasmPlugin config includes source policy locators for AuthPolicy with atomic strategy", func(ctx SpecContext) {
+		It("WasmPlugin config includes source policy locators for AuthPolicy with atomic strategy", Labels{"authpolicy"}, func(ctx SpecContext) {
 			// create httproute
 			httpRoute := tests.BuildBasicHttpRoute(routeName, TestGatewayName, testNamespace, []string{"*.example.com"})
 			Expect(testClient().Create(ctx, httpRoute)).To(Succeed())
@@ -2834,7 +2834,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 
 		}, testTimeOut)
 
-		It("WasmPlugin config includes source policy locators for AuthPolicy with overrides and atomic strategy", func(ctx SpecContext) {
+		It("WasmPlugin config includes source policy locators for AuthPolicy with overrides and atomic strategy", Labels{"authpolicy"}, func(ctx SpecContext) {
 			// create httproute
 			httpRoute := tests.BuildBasicHttpRoute(routeName, TestGatewayName, testNamespace, []string{"*.example.com"})
 			Expect(testClient().Create(ctx, httpRoute)).To(Succeed())
@@ -2960,7 +2960,7 @@ var _ = Describe("Rate Limiting EnvoyFilter controller", func() {
 
 		}, testTimeOut)
 
-		It("WasmPlugin config includes source policy locators for AuthPolicy with overrides and merge strategy", func(ctx SpecContext) {
+		It("WasmPlugin config includes source policy locators for AuthPolicy with overrides and merge strategy", Labels{"authpolicy"}, func(ctx SpecContext) {
 			// create httproute
 			httpRoute := tests.BuildBasicHttpRoute(routeName, TestGatewayName, testNamespace, []string{"*.example.com"})
 			Expect(testClient().Create(ctx, httpRoute)).To(Succeed())

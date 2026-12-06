@@ -3,6 +3,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.18.0
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/managed-by: helm
   name: apikeyapprovals.devportal.kuadrant.io
@@ -150,6 +151,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.18.0
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/managed-by: helm
   name: apikeyrequests.devportal.kuadrant.io
@@ -314,6 +316,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.18.0
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/managed-by: helm
   name: apikeys.devportal.kuadrant.io
@@ -642,6 +645,7 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.18.0
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/managed-by: helm
   name: apiproducts.devportal.kuadrant.io
@@ -14003,8 +14007,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          TelemetryPolicy enables custom metric labelling for Kuadrant data plane resources
-          through the use of dynamically evaluated CEL expressions.
+          TelemetryPolicy enables custom metric labelling and log field enrichment for
+          Kuadrant data plane resources through the use of dynamically evaluated CEL expressions.
         properties:
           apiVersion:
             description: |-
@@ -14025,6 +14029,35 @@ spec:
             type: object
           spec:
             properties:
+              logging:
+                description: Logging holds the telemetry logging configuration
+                properties:
+                  default:
+                    description: Default logging configuration that applies to all
+                      requests
+                    properties:
+                      fields:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          Fields to add to auth decision log records, where keys are field names and values are
+                          CEL expressions referencing well-known attributes (e.g. auth.identity.sub).
+                          Expressions referencing `auth.*` are evaluated in the auth provider; unresolved
+                          logging fields are omitted. Other CEL evaluation failures follow the failure mode
+                          of the corresponding protection service.
+                          If missing values are expected, guard against them, for example:
+                          `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
+                        minProperties: 1
+                        type: object
+                        x-kubernetes-validations:
+                        - message: field names must not contain periods
+                          rule: self.all(k, !k.contains('.'))
+                    required:
+                    - fields
+                    type: object
+                required:
+                - default
+                type: object
               metrics:
                 description: Metrics holds the telemetry metrics configuration
                 properties:
@@ -14037,7 +14070,12 @@ spec:
                           type: string
                         description: |-
                           Labels to add to metrics, where keys are label names and values are CEL expressions.
-                          Only labels whose CEL expressions resolve successfully will be included.
+                          On the authorization action, expressions referencing `auth.*` are evaluated in the auth
+                          provider and unresolved metric labels are omitted. Any other CEL evaluation failure,
+                          including an `auth.*` expression on a rate-limit action, follows the failure mode of the
+                          corresponding protection service.
+                          If missing values are expected, guard against them, for example:
+                          `"x-tenant" in request.headers ? request.headers["x-tenant"] : "unknown"`.
                         minProperties: 1
                         type: object
                     required:
@@ -14093,9 +14131,11 @@ spec:
                 - message: Invalid targetRef.kind. The only supported value is 'Gateway'
                   rule: self.kind == 'Gateway'
             required:
-            - metrics
             - targetRef
             type: object
+            x-kubernetes-validations:
+            - message: At least one of spec.metrics or spec.logging must be defined
+              rule: has(self.metrics) || has(self.logging)
           status:
             description: TelemetryPolicyStatus defines the observed state of TelemetryPolicy
             properties:
@@ -14629,11 +14669,61 @@ spec:
             type: object
           spec:
             properties:
+              dataExtraction:
+                description: |-
+                  DataExtraction configures how token usage data is extracted from requests and responses.
+                  If omitted, built-in defaults are used to extract total token usage from common LLM provider
+                  response shapes.
+                properties:
+                  response:
+                    additionalProperties:
+                      description: |-
+                        JSONPointerCandidates is an ordered list of JSON Pointer (RFC 6901) expressions evaluated against
+                        the response body. The first pointer that resolves to a numeric value is used. Reference tokens
+                        may not contain '"' or '\': these are legal, unescaped RFC 6901 characters, but this
+                        implementation embeds each pointer as a CEL string literal, so they are excluded here to avoid
+                        ambiguity between JSON Pointer content and CEL/wasm string escaping.
+                      items:
+                        pattern: ^(/([^/~"\\]|~[01])*)+$
+                        type: string
+                      maxItems: 8
+                      minItems: 1
+                      type: array
+                    description: Response configures data extraction from the response
+                      body.
+                    maxProperties: 16
+                    type: object
+                type: object
               defaults:
                 description: |-
                   Rules to apply as defaults. Can be overridden by more specific policy rules lower in the hierarchy and by less specific policy overrides.
                   Use one of: defaults, overrides, or bare set of policy rules (implicit defaults).
                 properties:
+                  dataExtraction:
+                    description: |-
+                      DataExtraction configures how token usage data is extracted from requests and responses.
+                      If omitted, built-in defaults are used to extract total token usage from common LLM provider
+                      response shapes.
+                    properties:
+                      response:
+                        additionalProperties:
+                          description: |-
+                            JSONPointerCandidates is an ordered list of JSON Pointer (RFC 6901) expressions evaluated against
+                            the response body. The first pointer that resolves to a numeric value is used. Reference tokens
+                            may not contain '"' or '\': these are legal, unescaped RFC 6901 characters, but this
+                            implementation embeds each pointer as a CEL string literal, so they are excluded here to avoid
+                            ambiguity between JSON Pointer content and CEL/wasm string escaping.
+                          items:
+                            pattern: ^(/([^/~"\\]|~[01])*)+$
+                            type: string
+                          maxItems: 8
+                          minItems: 1
+                          type: array
+                        description: Response configures data extraction from the
+                          response body.
+                        maxProperties: 16
+                        type: object
+                    type: object
                   limits:
                     additionalProperties:
                       description: TokenLimit represents a complete token-based rate
@@ -14851,6 +14941,31 @@ spec:
                   Rules to apply as overrides. Override all policy rules lower in the hierarchy. Can be overridden by less specific policy overrides.
                   Use one of: defaults, overrides, or bare set of policy rules (implicit defaults).
                 properties:
+                  dataExtraction:
+                    description: |-
+                      DataExtraction configures how token usage data is extracted from requests and responses.
+                      If omitted, built-in defaults are used to extract total token usage from common LLM provider
+                      response shapes.
+                    properties:
+                      response:
+                        additionalProperties:
+                          description: |-
+                            JSONPointerCandidates is an ordered list of JSON Pointer (RFC 6901) expressions evaluated against
+                            the response body. The first pointer that resolves to a numeric value is used. Reference tokens
+                            may not contain '"' or '\': these are legal, unescaped RFC 6901 characters, but this
+                            implementation embeds each pointer as a CEL string literal, so they are excluded here to avoid
+                            ambiguity between JSON Pointer content and CEL/wasm string escaping.
+                          items:
+                            pattern: ^(/([^/~"\\]|~[01])*)+$
+                            type: string
+                          maxItems: 8
+                          minItems: 1
+                          type: array
+                        description: Response configures data extraction from the
+                          response body.
+                        maxProperties: 16
+                        type: object
+                    type: object
                   limits:
                     additionalProperties:
                       description: TokenLimit represents a complete token-based rate
@@ -15052,6 +15167,11 @@ spec:
             - message: At least one spec.defaults.limits must be defined
               rule: 'has(self.defaults) ? has(self.defaults.limits) && size(self.defaults.limits)
                 > 0 : true'
+            - message: Implicit dataExtraction and explicit defaults are mutually
+                exclusive
+              rule: '!(has(self.defaults) && has(self.dataExtraction))'
+            - message: Implicit dataExtraction and overrides are mutually exclusive
+              rule: '!(has(self.overrides) && has(self.dataExtraction))'
           status:
             properties:
               conditions:
@@ -15132,60 +15252,10 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   labels:
-    app.kubernetes.io/managed-by: helm
-    app.kubernetes.io/name: developer-portal-controller
-  name: developer-portal-controller-manager
-  namespace: '{{ .Release.Namespace }}'
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  labels:
     app: kuadrant
     app.kubernetes.io/managed-by: helm
   name: kuadrant-operator-controller-manager
   namespace: '{{ .Release.Namespace }}'
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: helm
-    app.kubernetes.io/name: developer-portal-controller
-  name: developer-portal-leader-election-role
-  namespace: '{{ .Release.Namespace }}'
-rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - coordination.k8s.io
-  resources:
-  - leases
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
-- apiGroups:
-  - ""
-  resources:
-  - events
-  verbs:
-  - create
-  - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -15246,106 +15316,6 @@ rules:
   - get
   - list
   - delete
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: helm
-  name: developer-portal-manager-role
-rules:
-- apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - watch
-- apiGroups:
-  - devportal.kuadrant.io
-  resources:
-  - apikeyapprovals
-  - apikeyrequests
-  - apiproducts
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - devportal.kuadrant.io
-  resources:
-  - apikeyapprovals/status
-  - apikeyrequests/status
-  - apikeys/status
-  - apiproducts/status
-  verbs:
-  - get
-  - patch
-  - update
-- apiGroups:
-  - devportal.kuadrant.io
-  resources:
-  - apikeyrequests/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - devportal.kuadrant.io
-  resources:
-  - apikeys
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - extensions.kuadrant.io
-  resources:
-  - planpolicies
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - extensions.kuadrant.io
-  resources:
-  - planpolicies/status
-  verbs:
-  - get
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - httproutes
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - gateway.networking.k8s.io
-  resources:
-  - httproutes/status
-  verbs:
-  - get
-- apiGroups:
-  - kuadrant.io
-  resources:
-  - authpolicies
-  - kuadrants
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - kuadrant.io
-  resources:
-  - authpolicies/status
-  verbs:
-  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -15632,6 +15602,10 @@ rules:
 - apiGroups:
   - apiextensions.k8s.io
   resourceNames:
+  - apikeyapprovals.devportal.kuadrant.io
+  - apikeyrequests.devportal.kuadrant.io
+  - apikeys.devportal.kuadrant.io
+  - apiproducts.devportal.kuadrant.io
   - authconfigs.authorino.kuadrant.io
   - authorinos.operator.authorino.kuadrant.io
   - dnshealthcheckprobes.kuadrant.io
@@ -15751,7 +15725,6 @@ rules:
   - oidcpolicies
   - planpolicies
   - telemetrypolicies
-  - threatpolicies
   verbs:
   - get
   - list
@@ -15764,7 +15737,6 @@ rules:
   - oidcpolicies/finalizers
   - planpolicies/finalizers
   - telemetrypolicies/finalizers
-  - threatpolicies/finalizers
   verbs:
   - update
 - apiGroups:
@@ -15773,7 +15745,6 @@ rules:
   - oidcpolicies/status
   - planpolicies/status
   - telemetrypolicies/status
-  - threatpolicies/status
   verbs:
   - get
   - patch
@@ -15971,6 +15942,7 @@ rules:
   - rbac.authorization.k8s.io
   resourceNames:
   - authorino-operator-manager
+  - developer-portal-controller-manager-rolebinding
   - dns-operator-manager-rolebinding
   - dns-operator-remote-cluster-rolebinding
   - limitador-operator-manager-rolebinding
@@ -15998,6 +15970,10 @@ rules:
   - authorino-manager-role
   - authorino-operator
   - authorino-operator-manager
+  - authorino-set-cluster-wide
+  - authorino-set-image
+  - authorino-set-superseding-host-subsets
+  - developer-portal-controller-manager-role
   - dns-operator-manager-role
   - dns-operator-remote-cluster-role
   - limitador-operator-controller-manager
@@ -16042,23 +16018,6 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   labels:
-    app.kubernetes.io/managed-by: helm
-    app.kubernetes.io/name: developer-portal-controller
-  name: developer-portal-leader-election-rolebinding
-  namespace: '{{ .Release.Namespace }}'
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: developer-portal-leader-election-role
-subjects:
-- kind: ServiceAccount
-  name: developer-portal-controller-manager
-  namespace: '{{ .Release.Namespace }}'
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  labels:
     app: kuadrant
     app.kubernetes.io/managed-by: helm
   name: kuadrant-operator-leader-election-rolebinding
@@ -16087,22 +16046,6 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: kuadrant-operator-controller-manager
-  namespace: '{{ .Release.Namespace }}'
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: helm
-    app.kubernetes.io/name: developer-portal-controller
-  name: developer-portal-manager-rolebinding
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: developer-portal-manager-role
-subjects:
-- kind: ServiceAccount
-  name: developer-portal-controller-manager
   namespace: '{{ .Release.Namespace }}'
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -16287,10 +16230,10 @@ spec:
         resources:
           limits:
             cpu: 200m
-            memory: 300Mi
+            memory: 500Mi
           requests:
             cpu: 200m
-            memory: 200Mi
+            memory: 350Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:

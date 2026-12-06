@@ -42,9 +42,11 @@ import (
 	istionetworkingv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
@@ -64,10 +66,12 @@ import (
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
 	controllers "github.com/kuadrant/kuadrant-operator/internal/controller"
 	"github.com/kuadrant/kuadrant-operator/internal/controlplane"
+	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 	"github.com/kuadrant/kuadrant-operator/internal/log"
 	"github.com/kuadrant/kuadrant-operator/internal/metrics"
 	kuadrantOtel "github.com/kuadrant/kuadrant-operator/internal/otel"
 	"github.com/kuadrant/kuadrant-operator/internal/trace"
+	"github.com/kuadrant/kuadrant-operator/internal/wasm"
 	//+kubebuilder:scaffold:imports
 )
 
@@ -202,6 +206,12 @@ func main() {
 
 	setupLog := log.Log
 
+	if err := wasm.ValidateMaxDecodedConfigSize(); err != nil {
+		setupLog.Error(err, "invalid wasm config decompression limit")
+		os.Exit(1)
+	}
+	setupLog.Info("wasm config decompression limit", "maxDecodedConfigBytes", wasm.MaxDecodedConfigSize())
+
 	var (
 		metricsAddr          string
 		enableLeaderElection bool
@@ -257,10 +267,43 @@ func main() {
 		// Restrict caching secrets to operator namespace
 		Cache: cache.Options{
 			ByObject: map[client.Object]cache.ByObject{
+				&appsv1.Deployment{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+						cache.AllNamespaces: {
+							LabelSelector: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/part-of": "kuadrant"}),
+						},
+					},
+				},
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+					},
+				},
 				&corev1.Secret{}: {
 					Namespaces: map[string]cache.Config{
 						operatorNamespace: {},
 					},
+				},
+				&networkingv1.NetworkPolicy{}: {
+					Label: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "kuadrant-operator"}),
+				},
+				&monitoringv1.PodMonitor{}: {
+					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
+				},
+				&monitoringv1.ServiceMonitor{}: {
+					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
+				},
+				&corev1.Service{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+					},
+				},
+				&corev1.ServiceAccount{}: {
+					Label: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "kuadrant-operator"}),
+				},
+				&istionetworkingv1alpha3.EnvoyFilter{}: {
+					Label: labels.SelectorFromSet(labels.Set{"kuadrant.io/managed": "true"}),
 				},
 			},
 		},
@@ -269,9 +312,11 @@ func main() {
 	restConfig := ctrl.GetConfigOrDie()
 	ctx := ctrl.SetupSignalHandler()
 
+	cpLogger := setupLog.WithName("controlplane")
+
 	// Pre-manager: bootstrap child operator CRDs so PolicyMachineryController
 	// finds them when it checks for CRD availability at boot.
-	componentDeployer, err := controlplane.NewDeployer(restConfig, operatorNamespace, setupLog)
+	componentDeployer, err := controlplane.NewDeployer(restConfig, operatorNamespace, cpLogger)
 	if err != nil {
 		setupLog.Error(err, "unable to create component deployer")
 		os.Exit(1)
@@ -300,7 +345,7 @@ func main() {
 
 	// Register KuadrantControlPlane controller (standard controller-runtime).
 	// Manages child operator deployment and drift reconciliation.
-	cpReconciler := controlplane.NewReconciler(mgr.GetClient(), componentDeployer, mgr.GetEventRecorder("kuadrant-control-plane"), setupLog)
+	cpReconciler := controlplane.NewReconciler(mgr.GetClient(), componentDeployer, mgr.GetEventRecorder("kuadrant-control-plane"), cpLogger)
 	if err := cpReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to setup KuadrantControlPlane controller")
 		os.Exit(1)
@@ -311,7 +356,7 @@ func main() {
 	if err := mgr.Add(controlplane.NewBootstrapRunnable(
 		restConfig, scheme,
 		mgr.GetEventRecorder("kuadrant-control-plane"),
-		operatorNamespace, setupLog,
+		operatorNamespace, cpLogger,
 	)); err != nil {
 		setupLog.Error(err, "unable to register bootstrap runnable")
 		os.Exit(1)

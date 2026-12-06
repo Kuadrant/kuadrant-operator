@@ -49,7 +49,7 @@ BUNDLE_METADATA_OPTS ?= $(BUNDLE_CHANNELS) $(BUNDLE_DEFAULT_CHANNEL)
 USE_IMAGE_DIGESTS ?= false
 
 # BUNDLE_GEN_FLAGS are the flags passed to the operator-sdk generate bundle command
-BUNDLE_GEN_FLAGS ?= -q --overwrite --version $(BUNDLE_VERSION) $(BUNDLE_METADATA_OPTS) --extra-service-accounts=developer-portal-controller-manager
+BUNDLE_GEN_FLAGS ?= -q --overwrite --version $(BUNDLE_VERSION) $(BUNDLE_METADATA_OPTS)
 ifeq ($(USE_IMAGE_DIGESTS), true)
 	BUNDLE_GEN_FLAGS += --use-image-digests
 endif
@@ -104,7 +104,7 @@ endif
 IMG ?= $(IMAGE_TAG_BASE):$(IMAGE_TAG)
 
 # Directories containing unit & integration test packages
-UNIT_DIRS := ./pkg/... ./api/... ./internal/... ./hack/sync-components...
+UNIT_DIRS := ./pkg/... ./api/... ./internal/... ./cmd/... ./hack/sync-components...
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -226,13 +226,10 @@ developerportal_version_is_semantic := $(call is_semantic_version,$(DEVELOPERPOR
 
 ifeq (latest,$(DEVELOPERPORTAL_VERSION))
 RELATED_IMAGE_DEVELOPERPORTAL ?= quay.io/kuadrant/developer-portal-controller:latest
-DEVELOPERPORTAL_GITREF = main
 else ifeq (true,$(developerportal_version_is_semantic))
 RELATED_IMAGE_DEVELOPERPORTAL ?= quay.io/kuadrant/developer-portal-controller:v$(DEVELOPERPORTAL_VERSION)
-DEVELOPERPORTAL_GITREF = v$(DEVELOPERPORTAL_VERSION)
 else
 RELATED_IMAGE_DEVELOPERPORTAL ?= quay.io/kuadrant/developer-portal-controller:$(DEVELOPERPORTAL_VERSION)
-DEVELOPERPORTAL_GITREF = $(DEVELOPERPORTAL_VERSION)
 endif
 
 ## console-plugin
@@ -298,7 +295,7 @@ OPM_VERSION ?= v1.48.0
 KIND_VERSION ?= v0.31.0
 ACT_VERSION ?= latest
 HELM_VERSION ?= v3.15.0
-GOLANGCI_LINT_VERSION ?= v2.12.2
+GOLANGCI_LINT_VERSION ?= v2.15.0
 RATCHET_VERSION ?= v0.11.4
 
 ## Versioned Binaries
@@ -369,12 +366,6 @@ $(RATCHET_V_BINARY): $(LOCALBIN)
 	$(call go-install-tool,$(RATCHET),github.com/sethvargo/ratchet,$(RATCHET_VERSION))
 
 ##@ Development
-define patch-config
-	envsubst \
-		< $1 \
-		> $2
-endef
-
 define update-csv-config
 	V="$1" \
 	$(YQ) eval '$(3) = strenv(V)' -i $2
@@ -401,24 +392,21 @@ extensions-manifests: controller-gen ## Generate WebhookConfiguration, ClusterRo
 	done
 
 
-.PHONY: dependencies-manifests
-dependencies-manifests: export DEVELOPERPORTAL_GITREF := $(DEVELOPERPORTAL_GITREF)
-dependencies-manifests: ## Update kuadrant dependencies manifests.
-	$(call patch-config,config/dependencies/developer-portal/kustomization.template.yaml,config/dependencies/developer-portal/kustomization.yaml)
-
 COMPONENT_CHARTS_DIR = $(PROJECT_PATH)/component-charts
 
 .PHONY: sync-component-charts
+sync-component-charts: export SYNC_ARGS := $(SYNC_ARGS)
 sync-component-charts: ## Sync component Helm charts from upstream repos.
-	@go run $(PROJECT_PATH)/hack/sync-components/ sync --config $(COMPONENT_CHARTS_DIR)/sync.yaml
+	@go run $(PROJECT_PATH)/hack/sync-components/ sync --config $(COMPONENT_CHARTS_DIR)/sync.yaml $(SYNC_ARGS)
 
 .PHONY: sync-component-chart
 sync-component-chart: export COMPONENT := $(COMPONENT)
+sync-component-chart: export SYNC_ARGS := $(SYNC_ARGS)
 sync-component-chart: ## Sync a single component chart. Usage: make sync-component-chart COMPONENT=dns-operator
 ifndef COMPONENT
 	$(error COMPONENT is required. Usage: make sync-component-chart COMPONENT=dns-operator)
 endif
-	@go run $(PROJECT_PATH)/hack/sync-components/ sync --config $(COMPONENT_CHARTS_DIR)/sync.yaml --component "$${COMPONENT}"
+	@go run $(PROJECT_PATH)/hack/sync-components/ sync --config $(COMPONENT_CHARTS_DIR)/sync.yaml --component "$${COMPONENT}" $(SYNC_ARGS)
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -577,7 +565,7 @@ set-related-images: yq ## Set RELATED_IMAGE_* env vars in config/manager/manager
 	$(YQ) eval '(select(.kind == "Deployment").spec.template.spec.containers[].env[] | select(.name == "RELATED_IMAGE_CONSOLE_PLUGIN_PF5").value) = strenv(V)' -i config/manager/manager.yaml
 
 .PHONY: bundle
-bundle: opm manifests dependencies-manifests kustomize operator-sdk set-related-images ## Generate bundle manifests and metadata, then validate generated files.
+bundle: opm manifests kustomize operator-sdk set-related-images ## Generate bundle manifests and metadata, then validate generated files.
 	@echo "Cleaning bundle manifests..."
 	rm -rf bundle/manifests
 	$(OPERATOR_SDK) generate kustomize manifests -q

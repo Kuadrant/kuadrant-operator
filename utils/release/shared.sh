@@ -35,10 +35,12 @@ fi
 
 # Preserve caller-supplied Make/environment variables before release.yaml
 # parsing replaces component version names. The nested make receives these first.
-declare -A RELEASE_CALLER_OVERRIDES=()
+# Use prefixed scalars rather than Bash 4 associative arrays so this also
+# works with the Bash 3.2 shipped by macOS.
 for release_var in VERSION IMG RELATED_IMAGE_AUTHORINO RELATED_IMAGE_AUTHORINO_OPERATOR RELATED_IMAGE_LIMITADOR RELATED_IMAGE_LIMITADOR_OPERATOR RELATED_IMAGE_DNS_OPERATOR RELATED_IMAGE_MCP_GATEWAY RELATED_IMAGE_MCP_GATEWAY_BROKER RELATED_IMAGE_WASMSHIM RELATED_IMAGE_DEVELOPERPORTAL RELATED_IMAGE_CONSOLE_PLUGIN_LATEST AUTHORINO_VERSION AUTHORINO_OPERATOR_VERSION LIMITADOR_VERSION LIMITADOR_OPERATOR_VERSION DNS_OPERATOR_VERSION MCP_GATEWAY_VERSION WASM_SHIM_VERSION DEVELOPERPORTAL_VERSION CONSOLEPLUGIN_VERSION BUNDLE_METADATA_OPTS CHANNELS DEFAULT_CHANNEL; do
+  unset "release_caller_$release_var"
   if [[ ${!release_var+x} ]]; then
-    RELEASE_CALLER_OVERRIDES["$release_var"]="${!release_var}"
+    printf -v "release_caller_$release_var" '%s' "${!release_var}"
   fi
 done
 unset release_var
@@ -79,9 +81,10 @@ release_make_version() {
 # allow the mechanical Makefile to derive the matching image from that version.
 release_make_arg() {
   local name="$1" fallback="$2" derives_from="${3:-}"
-  if [[ ${RELEASE_CALLER_OVERRIDES[$name]+present} ]]; then
-    RELEASE_MAKE_ARGS+=("$name=${RELEASE_CALLER_OVERRIDES[$name]}")
-  elif [[ -z "$derives_from" || ! ${RELEASE_CALLER_OVERRIDES[$derives_from]+present} ]]; then
+  local override="release_caller_$name" source_override="release_caller_$derives_from"
+  if [[ ${!override+x} ]]; then
+    RELEASE_MAKE_ARGS+=("$name=${!override}")
+  elif [[ -z "$derives_from" || ! ${!source_override+x} ]]; then
     RELEASE_MAKE_ARGS+=("$name=$fallback")
   fi
 }
@@ -109,4 +112,17 @@ release_make_args() {
   release_make_arg WASM_SHIM_VERSION "$(release_make_version "$WASM_SHIM_VERSION")"
   release_make_arg DEVELOPERPORTAL_VERSION "$(release_make_version "$DEVELOPERPORTAL_VERSION")"
   release_make_arg CONSOLEPLUGIN_VERSION "$(release_make_version "$CONSOLEPLUGIN_VERSION")"
+}
+
+# Resolve metadata options once for both generation and post-validation.
+release_bundle_metadata() {
+  release_bundle_default_channel="${release_caller_DEFAULT_CHANNEL-$OLM_DEFAULT_CHANNEL}"
+  if [[ ${release_caller_BUNDLE_METADATA_OPTS+x} ]]; then
+    release_bundle_metadata_opts="$release_caller_BUNDLE_METADATA_OPTS"
+  else
+    release_bundle_metadata_opts="--channels=${release_caller_CHANNELS-$OLM_CHANNELS}"
+    if [[ "$release_bundle_default_channel" != "null" ]]; then
+      release_bundle_metadata_opts+=" --default-channel=$release_bundle_default_channel"
+    fi
+  fi
 }

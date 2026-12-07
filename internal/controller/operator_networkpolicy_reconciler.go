@@ -28,6 +28,10 @@ const (
 	dnsOperatorDeployment       = "dns-operator-controller-manager"
 	kuadrantOperatorDeployment  = "kuadrant-operator-controller-manager"
 	limitadorOperatorDeployment = "limitador-operator-controller-manager"
+	mcpGatewayDeployment        = "mcp-gateway-controller"
+
+	// mcp-gateway names its controller container differently from the other operators
+	mcpGatewayContainer = "mcp-controller"
 )
 
 type OperatorNetworkPolicyReconciler struct {
@@ -147,7 +151,7 @@ func processDeployment(logger logr.Logger, deployment *appsv1.Deployment, topolo
 	switch deployment.GetName() {
 	case kuadrantOperatorDeployment:
 		return kuadrantOperatorPolicy(logger, deployment, topology)
-	case authorinoOperatorDeployment, dnsOperatorDeployment, limitadorOperatorDeployment:
+	case authorinoOperatorDeployment, dnsOperatorDeployment, limitadorOperatorDeployment, mcpGatewayDeployment:
 		return commonOperatorPolicy(logger, deployment, topology)
 	default:
 		err := fmt.Errorf("no default function found")
@@ -293,8 +297,10 @@ func kuadrantOperatorPolicy(logger logr.Logger, deployment *appsv1.Deployment, t
 }
 
 func getManagerPortValue(name string, deployment *appsv1.Deployment) (int, error) {
-	// containerName is always manager in how we have operators configured.
 	containerName := "manager"
+	if deployment.GetName() == mcpGatewayDeployment {
+		containerName = mcpGatewayContainer
+	}
 	for _, container := range deployment.Spec.Template.Spec.Containers {
 		if container.Name == containerName {
 			for _, port := range container.Ports {

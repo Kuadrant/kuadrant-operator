@@ -187,6 +187,13 @@ func NewPolicyMachineryController(manager ctrlruntime.Manager, client *dynamic.D
 			controller.WithPredicates(&ctrlruntimepredicate.TypedGenerationChangedPredicate[*appsv1.Deployment]{}),
 			controller.FilterResourcesByField[*appsv1.Deployment]("metadata.name=limitador-operator-controller-manager"),
 		)),
+		controller.WithRunnable("mcp-gateway controller deployment watcher", controller.Watch(
+			&appsv1.Deployment{},
+			kuadrantv1beta1.DeploymentsResource,
+			metav1.NamespaceAll,
+			controller.WithPredicates(&ctrlruntimepredicate.TypedGenerationChangedPredicate[*appsv1.Deployment]{}),
+			controller.FilterResourcesByField[*appsv1.Deployment]("metadata.name=mcp-gateway-controller"),
+		)),
 		controller.WithRunnable("networkPolicy watcher", controller.Watch(
 			&networkingv1.NetworkPolicy{},
 			kuadrantv1beta1.NetworkPolicyResource,

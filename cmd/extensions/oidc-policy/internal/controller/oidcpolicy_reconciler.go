@@ -316,6 +316,9 @@ func buildTargetCookieExpression(hostname string, protocol gatewayapiv1.Protocol
 }
 
 func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	if err := validateTokenSource(pol.GetTokenSource()); err != nil {
+		return nil, err
+	}
 	authorizeURL, err := pol.GetAuthorizeURL(igw.GetURL())
 	if err != nil {
 		return nil, err
@@ -676,6 +679,21 @@ func credentialsSource(tokenSource *authorinov1beta3.Credentials) authorinov1bet
 	default:
 		return authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: v1alpha1.DefaultTokenSourceName}}
 	}
+}
+
+// validateTokenSource rejects CR and LF in values that end up in response headers.
+func validateTokenSource(tokenSource *authorinov1beta3.Credentials) error {
+	switch tokenSource.GetType() {
+	case authorinov1beta3.AuthorizationHeaderCredentials:
+		if strings.ContainsAny(tokenSource.AuthorizationHeader.Prefix, "\r\n") {
+			return fmt.Errorf("tokenSource.authorizationHeader.prefix must not contain CR or LF")
+		}
+	case authorinov1beta3.CookieCredentials:
+		if strings.ContainsAny(tokenSource.Cookie.Name, "\r\n") {
+			return fmt.Errorf("tokenSource.cookie.name must not contain CR or LF")
+		}
+	}
+	return nil
 }
 
 func credentialsHeader(tokenSource *authorinov1beta3.Credentials, igw *ingressGatewayInfo) map[string]authorinov1beta3.ValueOrSelector {

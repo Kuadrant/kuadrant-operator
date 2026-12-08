@@ -735,3 +735,30 @@ func TestCookieHeadersQuoteValues(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildMainAuthPolicyRejectsCRLFInTokenSource(t *testing.T) {
+	cases := map[string]struct {
+		tokenSource *authorinov1beta3.Credentials
+		wantErr     bool
+	}{
+		"prefix":         {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer"}}, false},
+		"prefix with LF": {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\nX-Injected: 1"}}, true},
+		"prefix with CR": {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\r"}}, true},
+		"cookie":         {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt"}}, false},
+		"cookie with LF": {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\nX-Injected: 1"}}, true},
+		"cookie with CR": {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\r"}}, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pol := &v1alpha1.OIDCPolicy{}
+			pol.Spec.Provider = &v1alpha1.Provider{IssuerURL: "https://issuer.example.com", ClientID: "client"}
+			pol.Spec.Auth = &v1alpha1.Auth{TokenSource: tc.tokenSource}
+			igw := &ingressGatewayInfo{Hostname: "example.com", Protocol: gatewayapiv1.HTTPProtocolType, Port: 80}
+
+			_, err := buildMainAuthPolicy(pol, igw)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("buildMainAuthPolicy error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

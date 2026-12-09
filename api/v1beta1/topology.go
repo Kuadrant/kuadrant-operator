@@ -195,6 +195,7 @@ func LinkSubDeploymentsToKuadrantDeployment(objs controller.Store) machinery.Lin
 		"authorino-operator",
 		"dns-operator-controller-manager",
 		"limitador-operator-controller-manager",
+		"mcp-gateway-controller",
 	}
 
 	return machinery.LinkFunc{

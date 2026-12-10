@@ -1,1 +1,9 @@
-# For its first iteration, this chart won't be configurable with helm settings
+controllerManager:
+  # Resource requests and limits for the kuadrant-operator controller manager container
+  resources:
+    limits:
+      cpu: 200m
+      memory: 500Mi
+    requests:
+      cpu: 200m
+      memory: 350Mi

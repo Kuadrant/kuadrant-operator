@@ -11,7 +11,12 @@ helm-build: kustomize manifests set-related-images ## Build the helm chart from 
 	cd config/manager && $(KUSTOMIZE) edit set image controller=$(IMG)
 	# Build the helm chart templates from kustomize manifests
 	# LoadRestrictionsNone: config/helm/developer-portal-crds reads CRDs from component-charts/
-	$(KUSTOMIZE) build --load-restrictor LoadRestrictionsNone config/helm > $(CHART_DIRECTORY)/templates/manifests.yaml
+	# Template the controller manager resources, defaults taken from config/manager
+	$(KUSTOMIZE) build --load-restrictor LoadRestrictionsNone config/helm \
+		| sed 's/resources: HELM_CONTROLLER_MANAGER_RESOURCES/resources: {{- toYaml .Values.controllerManager.resources | nindent 10 }}/' \
+		> $(CHART_DIRECTORY)/templates/manifests.yaml
+	R="$$($(YQ) e 'select(.kind == "Deployment") | .spec.template.spec.containers[0].resources' config/manager/manager.yaml)" \
+		$(YQ) -i e '.controllerManager.resources = env(R)' $(CHART_DIRECTORY)/values.yaml
 	# Set the helm chart version and dependencies versions
 	V="$(BUNDLE_VERSION)" $(YQ) -i e '.version = strenv(V)' $(CHART_DIRECTORY)/Chart.yaml
 	V="$(BUNDLE_VERSION)" $(YQ) -i e '.appVersion = strenv(V)' $(CHART_DIRECTORY)/Chart.yaml

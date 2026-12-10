@@ -32,7 +32,7 @@ components:
     repo: Kuadrant/mcp-gateway
     chart-path: charts/mcp-gateway
     tracked-branch: main
-    ref: 14a1ff4a426e95a6196f0e781697244a59e76eeb
+    ref: 595ef0e1bed6322d4cddc7efda646591c26fc087
     auto-merge: true
   developer-portal-controller:
     repo: Kuadrant/developer-portal-controller

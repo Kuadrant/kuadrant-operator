@@ -1,6 +1,6 @@
 # RBAC for Gateway API Personas
 
-This guide demonstrates how to configure Role-Based Access Control (RBAC) for different personas working with Kuadrant and Gateway API resources. It aligns with the [Gateway API roles and personas](https://gateway-api.sigs.k8s.io/concepts/roles-and-personas/) model.
+This guide demonstrates how to configure Role-Based Access Control (RBAC) for different personas working with Kuadrant and Gateway API resources. It aligns with the [Gateway API roles and personas](https://gateway-api.sigs.k8s.io/docs/concepts/roles-and-personas/) model.
 
 ## Overview
 
@@ -948,7 +948,7 @@ This policy ensures that in the `frontend` namespace, all AuthPolicy, RateLimitP
 
 ## Related Resources
 
-- [Gateway API Roles and Personas](https://gateway-api.sigs.k8s.io/concepts/roles-and-personas/)
+- [Gateway API Roles and Personas](https://gateway-api.sigs.k8s.io/docs/concepts/roles-and-personas/)
 - [Kubernetes RBAC Documentation](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)
 
 ## Troubleshooting

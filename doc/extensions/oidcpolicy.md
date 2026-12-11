@@ -15,7 +15,7 @@ token exchange via secure channel and other default protection rules for a given
 
 ### Integration
 
-OIDCPolicy works in conjunction with the [Extensions SDK](authoring-extensions.md), AuthPolicy and [Gateway API HTTPRoute](https://gateway-api.sigs.k8s.io/api-types/httproute/):
+OIDCPolicy works in conjunction with the [Extensions SDK](authoring-extensions.md), AuthPolicy and [Gateway API HTTPRoute](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/):
 
 1. **OIDCPolicy** Entry point for provider configuration and authorization rules.
 2. The policy automatically creates an `HTTPRoute` for the callback from the IDP and `AuthPolicies` for the protected rule and the callback one for token exchange
@@ -137,7 +137,7 @@ Check out the following user guide for a complete example of using PlanPolicy:
 
 ## Known limitations
 
-- The _OIDCPolicy_, at the moment, only targets  [GatewayAPI HTTPRoute](https://gateway-api.sigs.k8s.io/api-types/httproute/) objects
+- The _OIDCPolicy_, at the moment, only targets  [GatewayAPI HTTPRoute](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/) objects
 - It only implements the [OpenID Connect Authorization Code Flow](https://openid.net/specs/openid-connect-core-1_0.html#CodeFlowAuth) (recommended). Missing Implicit and Hybrid Flow
 - Current OIDC Workflow works only for Browser apps and Native apps that manage the Auth via browser
 - TokenSource works only with `cookies` as of today

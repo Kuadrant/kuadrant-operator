@@ -358,5 +358,5 @@ If nothing is reconciling at all, the handshake is the first thing to check. The
 - [Gateway API Policy Attachment](https://gateway-api.sigs.k8s.io/geps/gep-713/)
 - [Kuadrant's introduction to CEL](../cel/introduction.md)
 - [CEL language definition](https://github.com/google/cel-spec)
-- [Authorino documentation](https://docs.kuadrant.io/authorino/)
-- [Limitador documentation](https://docs.kuadrant.io/limitador/)
+- [Authorino documentation](https://github.com/Kuadrant/authorino/tree/main/docs)
+- [Limitador documentation](https://github.com/Kuadrant/limitador/blob/main/README.md)

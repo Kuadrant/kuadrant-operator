@@ -5,8 +5,8 @@ name: Documentation Link Check (Weekly)
 
 on:
   schedule:
-    # Monday at 07:02 UTC
-    - cron: '2 7 * * 1'
+    # Monday at 07:07 UTC
+    - cron: '7 7 * * 1'
   workflow_dispatch:
 
 concurrency:

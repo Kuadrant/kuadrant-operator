@@ -1,6 +1,15 @@
 {
+	"skip":[
+		"^https://kubernetes\\.slack\\.com/archives/.*",
+		"^http://127\\.0\\.0\\.1:(3000|9090).*",
+		"^http://localhost:(9090|16686).*",
+		"^https://grpcb\\.in/.*",
+		"^https://docs\\.redhat\\.com/.*",
+		"^https://developers\\.redhat\\.com/.*",
+		".*doc/proposals/rlp-target-gateway-resource\\.md.*"
+	],
+
 	"recurse": true,
 	"directoryListing": true,
 	"markdown": true
 }
-

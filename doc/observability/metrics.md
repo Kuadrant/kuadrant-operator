@@ -50,7 +50,7 @@ readiness. These metrics are critical for understanding whether the operator can
 Resource metrics, like CPU, memory and disk usage, primarily come from the Kubernetes
 metrics components. These include `container_cpu_usage_seconds_total`, `container_memory_working_set_bytes`
 and `kubelet_volume_stats_used_bytes`.
-A [stable list of metrics](https://github.com/kubernetes/kubernetes/blob/master/test/instrumentation/testdata/stable-metrics-list.yaml)
+A [stable list of metrics](https://github.com/kubernetes/kubernetes/blob/master/hack/tools/instrumentation/testdata/stable-metrics-list.yaml)
 is maintained in
 the Kubernetes repository. These low-level metrics typically have a set of
 [recording rules](https://prometheus.io/docs/practices/rules/#aggregation) that

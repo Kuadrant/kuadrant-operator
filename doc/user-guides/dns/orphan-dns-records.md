@@ -1,6 +1,6 @@
 ## Orphan DNS Records
 
-This document is focused around multi-cluster DNS where you have more than one instance of a gateway that shares a common hostname with other gateways and assumes you have the [observability](https://docs.kuadrant.io/0.10.0/kuadrant-operator/doc/observability/examples/) stack set up.
+This document is focused around multi-cluster DNS where you have more than one instance of a gateway that shares a common hostname with other gateways and assumes you have the [observability](https://github.com/Kuadrant/kuadrant-operator/tree/main/examples) stack set up.
 
 ### What is an orphan record?
 

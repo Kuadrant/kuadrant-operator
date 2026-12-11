@@ -84,7 +84,7 @@ In the modal popup click **Export** and then **Save to file**.
 
 ## Editing alerting rules
 
-Alerting rules can be defined in [PrometheusRules](https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/user-guides/alerting.md#configuring-alertmanager-in-prometheus) resources.
+Alerting rules can be defined in [PrometheusRules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) resources.
 The can be viewed in the Prometheus UI Alerts tab.
 Some example alerting rules are available in the [/examples](/examples) folder.
 

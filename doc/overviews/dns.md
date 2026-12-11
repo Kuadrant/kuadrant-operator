@@ -2,7 +2,7 @@
 
 A Kuadrant DNSPolicy custom resource:
 
-Targets Gateway API networking resources [Gateways](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.Gateway) to provide dns management by managing the lifecycle of dns records in external dns providers such as AWS Route53 and Google DNS.
+Targets Gateway API networking resources [Gateways](https://gateway-api.sigs.k8s.io/reference/api-spec/main/spec/#gateway) to provide dns management by managing the lifecycle of dns records in external dns providers such as AWS Route53 and Google DNS.
 
 ## How it works
 

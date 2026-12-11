@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,6 +27,8 @@ import (
 
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 	"github.com/kuadrant/kuadrant-operator/cmd/extensions/oidc-policy/api/v1alpha1"
+	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
+	"github.com/kuadrant/kuadrant-operator/internal/utils"
 	extcontroller "github.com/kuadrant/kuadrant-operator/pkg/extension/controller"
 	"github.com/kuadrant/kuadrant-operator/pkg/extension/types"
 )
@@ -42,6 +45,80 @@ type ingressGatewayInfo struct {
 	Protocol  gatewayapiv1.ProtocolType `json:"protocol"`
 	Port      int32                     `json:"port"`
 	url       *url.URL
+
+	// ListenerHostnames has the hostname of every HTTP and HTTPS listener, empty for listeners without one.
+	ListenerHostnames []string `json:"listenerHostnames"`
+}
+
+const ingressGatewayExpression = `{"protocol": self.findGateways()[0].spec.listeners[0].protocol,
+		"hostname": self.findGateways()[0].spec.listeners[0].hostname,
+		"port": self.findGateways()[0].spec.listeners[0].port,
+		"name": self.findGateways()[0].metadata.name,
+		"namespace": self.findGateways()[0].metadata.namespace,
+		"listenerHostnames": self.findGateways()[0].spec.listeners.filter(l, l.protocol in ['HTTP', 'HTTPS']).map(l, l.hostname)}`
+
+// isExactHost reports whether h is a real host name, not empty and not a wildcard pattern
+// like "*.example.com" (which is valid on a Gateway listener but not in a URL or cookie).
+func isExactHost(h string) bool {
+	return h != "" && !strings.Contains(h, "*")
+}
+
+// publicHost returns the host used for cookie domains and the callback route.
+// An exact listener hostname is kept as is. A wildcard or empty one is replaced by
+// the host of spec.provider.redirectURI, lowercased because Gateway API hostnames
+// must be lowercase. It returns an ErrInvalid when no exact host is available.
+func publicHost(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (string, error) {
+	var redirectHost string
+	if redirectURI := pol.Spec.Provider.RedirectURI; redirectURI != "" {
+		u, err := url.Parse(redirectURI)
+		if err != nil {
+			return "", err
+		}
+		if !isExactHost(u.Hostname()) {
+			return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI %q must use an exact hostname", redirectURI))
+		}
+		redirectHost = strings.ToLower(u.Hostname())
+	}
+	if isExactHost(igw.Hostname) {
+		return igw.Hostname, nil
+	}
+	if redirectHost == "" {
+		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("gateway %s/%s listener hostname %q is not an exact host, set spec.provider.redirectURI", igw.Namespace, igw.Name, igw.Hostname))
+	}
+	// The host ends up in HTTPRoute.spec.hostnames, which only accepts DNS-1123 names.
+	if errs := validation.IsDNS1123Subdomain(redirectHost); len(errs) > 0 {
+		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q is not a valid route hostname: %s", redirectHost, strings.Join(errs, ", ")))
+	}
+	// The callback route can attach to any HTTP or HTTPS listener of the gateway, not just the first one.
+	if !slices.ContainsFunc(igw.ListenerHostnames, func(h string) bool {
+		return h == "" || utils.Name(redirectHost).SubsetOf(utils.Name(h))
+	}) {
+		return "", kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("spec.provider.redirectURI host %q does not match any HTTP or HTTPS listener of gateway %s/%s", redirectHost, igw.Namespace, igw.Name))
+	}
+	return redirectHost, nil
+}
+
+// checkAppHost returns an ErrInvalid when the cookies set for the redirectURI host
+// can't reach every hostname of the target HTTPRoute, because login can't finish on the others.
+func (r *OIDCPolicyReconciler) checkAppHost(ctx context.Context, pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) error {
+	if isExactHost(igw.Hostname) || pol.Spec.TargetRef.Kind != gatewayapiv1.Kind(machinery.HTTPRouteGroupKind.Kind) {
+		return nil
+	}
+	host, err := publicHost(pol, igw)
+	if err != nil {
+		return err
+	}
+	route := &gatewayapiv1.HTTPRoute{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: pol.Namespace, Name: string(pol.Spec.TargetRef.Name)}, route); err != nil {
+		return err
+	}
+	i := slices.IndexFunc(route.Spec.Hostnames, func(h gatewayapiv1.Hostname) bool {
+		return string(h) != host && !strings.HasSuffix(string(h), "."+host)
+	})
+	if i < 0 {
+		return nil
+	}
+	return kuadrant.NewErrInvalid("OIDCPolicy", fmt.Errorf("cookies for spec.provider.redirectURI host %q can't reach hostname %q of HTTPRoute %s/%s, every route hostname must be that host or one of its subdomains", host, route.Spec.Hostnames[i], route.Namespace, route.Name))
 }
 
 func (g *ingressGatewayInfo) GetURL() *url.URL {
@@ -114,11 +191,7 @@ func (r *OIDCPolicyReconciler) Reconcile(ctx context.Context, request reconcile.
 		ctx,
 		kCtx,
 		oidcPolicy,
-		`{"protocol": self.findGateways()[0].spec.listeners[0].protocol,
-		"hostname": self.findGateways()[0].spec.listeners[0].hostname,
-		"port": self.findGateways()[0].spec.listeners[0].port,
-		"name": self.findGateways()[0].metadata.name,
-		"namespace": self.findGateways()[0].metadata.namespace}`,
+		ingressGatewayExpression,
 		true)
 
 	if err != nil {
@@ -149,6 +222,11 @@ func (r *OIDCPolicyReconciler) Reconcile(ctx context.Context, request reconcile.
 }
 
 func (r *OIDCPolicyReconciler) reconcileSpec(ctx context.Context, pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*v1alpha1.OIDCPolicyStatus, error) {
+	if err := r.checkAppHost(ctx, pol, igw); err != nil {
+		r.Logger.Error(err, "Failed to check the app host")
+		return calculateErrorStatus(pol, err), err
+	}
+
 	// Reconcile AuthPolicy for the oidc policy http route
 	mainAuthPol, err := r.reconcileMainAuthPolicy(ctx, pol, igw)
 	if err != nil {
@@ -312,6 +390,10 @@ func buildTargetCookieExpression(hostname string, protocol gatewayapiv1.Protocol
 }
 
 func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	host, err := publicHost(pol, igw)
+	if err != nil {
+		return nil, err
+	}
 	authorizeURL, err := pol.GetAuthorizeURL(igw.GetURL())
 	if err != nil {
 		return nil, err
@@ -321,7 +403,7 @@ func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*ku
 		return nil, err
 	}
 
-	setCookie := buildTargetCookieExpression(igw.Hostname, igw.Protocol)
+	setCookie := buildTargetCookieExpression(host, igw.Protocol)
 
 	var authorization = map[string]kuadrantv1.MergeableAuthorizationSpec{}
 	var authPatterns []authorinov1beta3.PatternExpressionOrRef
@@ -421,6 +503,16 @@ func buildCallbackHTTPRoute(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) *
 	gwName := gatewayapiv1.ObjectName(igw.Name)
 	gwNamespace := gatewayapiv1.Namespace(igw.Namespace)
 
+	// With a wildcard or empty listener hostname the route would inherit "*.example.com".
+	// Gateways like Istio then only serve it on hosts that have no route of their own,
+	// so the callback 404s on the app host. Pin it to the app host instead.
+	var hostnames []gatewayapiv1.Hostname
+	if !isExactHost(igw.Hostname) {
+		if host, err := publicHost(pol, igw); err == nil {
+			hostnames = []gatewayapiv1.Hostname{gatewayapiv1.Hostname(host)}
+		}
+	}
+
 	return &gatewayapiv1.HTTPRoute{
 		TypeMeta: metav1.TypeMeta{
 			Kind:       machinery.HTTPRouteGroupKind.Kind,
@@ -439,6 +531,7 @@ func buildCallbackHTTPRoute(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) *
 					},
 				},
 			},
+			Hostnames: hostnames,
 			Rules: []gatewayapiv1.HTTPRouteRule{
 				{
 					Matches: []gatewayapiv1.HTTPRouteMatch{
@@ -464,6 +557,10 @@ allow = true`, baseURL, igwURL, authorizeURL)
 }
 
 func buildCallbackAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	host, err := publicHost(pol, igw)
+	if err != nil {
+		return nil, err
+	}
 	igwURL := igw.GetURL()
 	tokenRequestURL, err := pol.GetTokenRequestURL()
 	if err != nil {
@@ -497,7 +594,14 @@ func buildCallbackAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) 
 		Expression: authorinov1beta3.CelExpression(callBodyCelExpression),
 	}
 
-	opaAuthorizationRule := buildOpaAuthorizationRule(baseURL, igwURL, authorizeURL)
+	// The gateway URL is the default landing page after login. It is only a usable URL
+	// when the listener hostname is exact, so fall back to the redirectURI base otherwise.
+	landingURL := igwURL
+	if !isExactHost(igw.Hostname) {
+		landingURL = baseURL
+	}
+
+	opaAuthorizationRule := buildOpaAuthorizationRule(baseURL, landingURL, authorizeURL)
 
 	return &kuadrantv1.AuthPolicy{
 		TypeMeta: metav1.TypeMeta{
@@ -569,7 +673,7 @@ func buildCallbackAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) 
 							Unauthorized: &kuadrantv1.MergeableDenyWithSpec{
 								DenyWithSpec: authorinov1beta3.DenyWithSpec{
 									Code:    302,
-									Headers: credentialsHeader(pol.GetTokenSource(), igw),
+									Headers: credentialsHeader(pol.GetTokenSource(), host, igw.Protocol),
 								},
 							},
 						},
@@ -674,7 +778,7 @@ func credentialsSource(tokenSource *authorinov1beta3.Credentials) authorinov1bet
 	}
 }
 
-func credentialsHeader(tokenSource *authorinov1beta3.Credentials, igw *ingressGatewayInfo) map[string]authorinov1beta3.ValueOrSelector {
+func credentialsHeader(tokenSource *authorinov1beta3.Credentials, host string, protocol gatewayapiv1.ProtocolType) map[string]authorinov1beta3.ValueOrSelector {
 	headers := make(map[string]authorinov1beta3.ValueOrSelector)
 	headers["location"] = authorinov1beta3.ValueOrSelector{Expression: "auth.authorization.location.location"}
 	switch tokenSource.GetType() {
@@ -683,17 +787,17 @@ func credentialsHeader(tokenSource *authorinov1beta3.Credentials, igw *ingressGa
 	case authorinov1beta3.CustomHeaderCredentials:
 		headers[tokenSource.CustomHeader.Name] = authorinov1beta3.ValueOrSelector{Expression: "auth.metadata.token.id_token"}
 	case authorinov1beta3.CookieCredentials:
-		headers["set-cookie"] = cookieHeader(tokenSource.Cookie.Name, igw)
+		headers["set-cookie"] = cookieHeader(tokenSource.Cookie.Name, host, protocol)
 	default:
-		headers["set-cookie"] = cookieHeader(v1alpha1.DefaultTokenSourceName, igw)
+		headers["set-cookie"] = cookieHeader(v1alpha1.DefaultTokenSourceName, host, protocol)
 	}
 	return headers
 }
 
-func cookieHeader(cookieName string, igw *ingressGatewayInfo) authorinov1beta3.ValueOrSelector {
+func cookieHeader(cookieName, host string, protocol gatewayapiv1.ProtocolType) authorinov1beta3.ValueOrSelector {
 	return authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fmt.Sprintf(`
 "%s=" + auth.metadata.token.id_token + "; domain=%s; HttpOnly; %s SameSite=Lax; Path=/; Max-Age=3600"
-`, cookieName, igw.Hostname, getSecureFlag(igw.Protocol)))}
+`, cookieName, host, getSecureFlag(protocol)))}
 }
 
 func getSecureFlag(protocol gatewayapiv1.ProtocolType) string {

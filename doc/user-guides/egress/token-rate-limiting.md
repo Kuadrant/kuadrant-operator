@@ -6,7 +6,7 @@ TokenRateLimitPolicy uses the same wasm-shim and Limitador infrastructure as Rat
 
 ## Prerequisites
 
-- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](/latest/getting-started) guide.
+- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide.
 - Egress gateway infrastructure deployed. Run the base setup first:
 
 ```sh

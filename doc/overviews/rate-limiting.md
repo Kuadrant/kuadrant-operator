@@ -2,7 +2,7 @@
 
 A Kuadrant RateLimitPolicy custom resource, often abbreviated "RateLimitPolicy":
 
-1. Targets Gateway API networking resources such as [HTTPRoutes](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.HTTPRoute), [GRPCRoutes](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.GRPCRoute), and [Gateways](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.Gateway), using these resources to obtain additional context, i.e., which traffic workload (HTTP attributes, hostnames, user attributes, etc) to rate limit.
+1. Targets Gateway API networking resources such as [HTTPRoutes](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/), [GRPCRoutes](https://gateway-api.sigs.k8s.io/reference/api-types/grpcroute/), and [Gateway](https://gateway-api.sigs.k8s.io/reference/api-types/gateway/), using these resources to obtain additional context, i.e., which traffic workload (HTTP attributes, hostnames, user attributes, etc) to rate limit.
 2. Supports targeting subsets (sections) of a network resource to apply the limits to.
 3. Abstracts the details of the underlying Rate Limit protocol and configuration resources, that have a much broader remit and surface area.
 4. Enables cluster operators to set defaults that govern behavior at the lower levels of the network, until a more specific policy is applied.
@@ -214,7 +214,7 @@ Check out the following user guides for examples of rate limiting services with 
 ### Known limitations
 
 - RateLimitPolicies can only target HTTPRoutes/GRPCRoutes/Gateways defined within the same namespace of the RateLimitPolicy.
-- Mixed HTTPRoute and GRPCRoute sharing the same hostname on a Gateway is not supported. Gateway implementations enforce [hostname uniqueness](https://gateway-api.sigs.k8s.io/concepts/api-overview/#hostname-matching) across route types — use separate hostnames for HTTP and gRPC traffic.
+- Mixed HTTPRoute and GRPCRoute sharing the same hostname on a Gateway is not supported. Gateway implementations enforce [hostname uniqueness](https://gateway-api.sigs.k8s.io/docs/concepts/hostnames/) across route types — use separate hostnames for HTTP and gRPC traffic.
 
 ## Implementation details
 

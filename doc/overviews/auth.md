@@ -40,7 +40,7 @@ This approach provides several benefits:
 
 A Kuadrant AuthPolicy custom resource:
 
-1. **Targets Gateway API resources**: Attaches to [HTTPRoute](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.HTTPRoute), [GRPCRoute](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.GRPCRoute), or [Gateway](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.Gateway) to define which traffic to protect
+1. **Targets Gateway API resources**: Attaches to [HTTPRoute](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/), [GRPCRoute](https://gateway-api.sigs.k8s.io/reference/api-types/grpcroute/), or [Gateway](https://gateway-api.sigs.k8s.io/reference/api-types/gateway/) to define which traffic to protect
 2. **Supports fine-grained targeting**: Apply policies to specific Gateway listeners or individual HTTPRoute/GRPCRoute rules using `sectionName`
 3. **Abstracts complexity**: Simplifies Envoy External Authorization configuration while providing access to powerful authentication methods
 4. **Enables platform governance**: Platform engineers can set `defaults` to establish security baselines that apply until application teams define more specific policies
@@ -382,5 +382,4 @@ Explore these user guides for complete examples of protecting services with Kuad
 ## Known limitations
 
 - AuthPolicies can only target HTTPRoutes/GRPCRoutes/Gateways defined within the same namespace of the AuthPolicy.
-- Mixed HTTPRoute and GRPCRoute sharing the same hostname on a Gateway is not supported. Gateway implementations enforce [hostname uniqueness](https://gateway-api.sigs.k8s.io/concepts/api-overview/#hostname-matching) across route types — use separate hostnames for HTTP and gRPC traffic.
 - AuthPolicies that reference other Kubernetes objects (typically `Secret`s) require those objects to the created in the same namespace as the `Kuadrant` custom resource managing the deployment. This is the case of AuthPolicies that define API key authentication with `allNamespaces` option set to `false` (default), where the API key Secrets must be created in the Kuadrant CR namespace and not in the AuthPolicy namespace.

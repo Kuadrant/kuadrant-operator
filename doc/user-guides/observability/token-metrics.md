@@ -14,10 +14,10 @@ This feature is for observability only and does not affect policy enforcement, b
 
 ## Prerequisites
 
-- A Kubernetes cluster with the Kuadrant operator installed. See our [Getting Started](/latest/getting-started) guide, which lets you quickly set up a local cluster for evaluation purposes.
+- A Kubernetes cluster with the Kuadrant operator installed. See our [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide, which lets you quickly set up a local cluster for evaluation purposes.
 - A monitoring stack deployed, specifically the Prometheus component for this tutorial.
   - For bare-metal Kubernetes: See [Installing Prometheus Operator](https://prometheus-operator.dev/docs/getting-started/installation/) guide.
-  - For OpenShift: See the [Configuring user workload monitoring](https://docs.redhat.com/en/documentation/openshift_container_platform/4.17/html/monitoring/configuring-user-workload-monitoring#preparing-to-configure-the-monitoring-stack-uwm) guide.
+  - For OpenShift: See the [Monitoring guide](https://docs.redhat.com/en/documentation/openshift_container_platform/5.0/html/monitoring/index).
 - Configure Observability for Gateway and Kuadrant components. See our [Configure Observability](monitors.md) guide for more information.
 - The [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl) command-line tool.
 - [Optional] The [jq](https://jqlang.org/) command-line tool.

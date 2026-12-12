@@ -130,7 +130,8 @@ func (g *GatewayWrapper) RemoveExcludedStatusAddresses(p *kuadrantv1.DNSPolicy) 
 					break
 				}
 			}
-			if exclude == address.Value {
+			if exclude == address.Value || (address.Type != nil && *address.Type == gatewayapiv1.HostnameAddressType &&
+				strings.EqualFold(strings.TrimSuffix(exclude, "."), strings.TrimSuffix(address.Value, "."))) {
 				found = true
 				break
 			}

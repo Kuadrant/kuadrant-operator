@@ -22,7 +22,7 @@ func TestGatewayWrapper_RemoveExcludedStatusAddresses(t *testing.T) {
 		ExpectErr bool
 	}{
 		{
-			Name: "ensure addresses in ingore are are removed from status",
+			Name: "exclude IPs and equivalent DNS hostnames",
 			Gateway: &gatewayapiv1.Gateway{
 				Status: gatewayapiv1.GatewayStatus{
 					Addresses: []gatewayapiv1.GatewayStatusAddress{
@@ -34,6 +34,10 @@ func TestGatewayWrapper_RemoveExcludedStatusAddresses(t *testing.T) {
 							Type:  &hostaddress,
 							Value: "example.com",
 						},
+						{
+							Type:  &hostaddress,
+							Value: "Retired.example.com.",
+						},
 					},
 				},
 			},
@@ -41,6 +45,7 @@ func TestGatewayWrapper_RemoveExcludedStatusAddresses(t *testing.T) {
 				Spec: kuadrantv1.DNSPolicySpec{
 					ExcludeAddresses: []string{
 						"1.1.1.1",
+						"retired.example.com",
 					},
 				},
 			},
@@ -48,10 +53,8 @@ func TestGatewayWrapper_RemoveExcludedStatusAddresses(t *testing.T) {
 				if len(g.Addresses) != 1 {
 					t.Fatalf("expected a single address but got %v ", len(g.Addresses))
 				}
-				for _, addr := range g.Addresses {
-					if addr.Value == "1.1.1.1" {
-						t.Fatalf("did not expect address %s to be present", "1.1.1.1")
-					}
+				if got := g.Addresses[0].Value; got != "example.com" {
+					t.Fatalf("expected example.com to remain, got %s", got)
 				}
 			},
 		},

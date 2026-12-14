@@ -1,5 +1,5 @@
 resources:
-- github.com/kuadrant/dns-operator/config/default?ref=v0.17.4
+- github.com/kuadrant/dns-operator/config/default?ref=v0.17.5
 
 patches:
   - path: deployment_patch.yaml

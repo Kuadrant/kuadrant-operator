@@ -42,14 +42,18 @@ import (
 	istionetworkingv1alpha3 "istio.io/client-go/pkg/apis/networking/v1alpha3"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/env"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -60,6 +64,7 @@ import (
 	kuadrantv1alpha1 "github.com/kuadrant/kuadrant-operator/api/v1alpha1"
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
 	controllers "github.com/kuadrant/kuadrant-operator/internal/controller"
+	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 	"github.com/kuadrant/kuadrant-operator/internal/log"
 	"github.com/kuadrant/kuadrant-operator/internal/metrics"
 	kuadrantOtel "github.com/kuadrant/kuadrant-operator/internal/otel"
@@ -241,6 +246,11 @@ func main() {
 		)
 	}
 
+	operatorNamespace := env.GetString("OPERATOR_NAMESPACE", "")
+	if operatorNamespace == "" {
+		panic("OPERATOR_NAMESPACE environment variable must be set")
+	}
+
 	options := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
@@ -248,10 +258,41 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "f139389e.kuadrant.io",
-	}
-
-	if env.GetString("OPERATOR_NAMESPACE", "") == "" {
-		panic("OPERATOR_NAMESPACE environment variable must be set")
+		// Restrict caching to operator-managed resources
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&appsv1.Deployment{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+						cache.AllNamespaces: {
+							LabelSelector: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/part-of": "kuadrant"}),
+						},
+					},
+				},
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+					},
+				},
+				&monitoringv1.PodMonitor{}: {
+					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
+				},
+				&monitoringv1.ServiceMonitor{}: {
+					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
+				},
+				&corev1.Service{}: {
+					Namespaces: map[string]cache.Config{
+						operatorNamespace: {},
+					},
+				},
+				&corev1.ServiceAccount{}: {
+					Label: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "kuadrant-operator"}),
+				},
+				&istionetworkingv1alpha3.EnvoyFilter{}: {
+					Label: labels.SelectorFromSet(labels.Set{"kuadrant.io/managed": "true"}),
+				},
+			},
+		},
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), options)
@@ -271,13 +312,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	client, err := dynamic.NewForConfig(mgr.GetConfig())
+	dynamicClient, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "unable to create client")
 		os.Exit(1)
 	}
 
-	stateOfTheWorld, err := controllers.NewPolicyMachineryController(mgr, client, log.Log, opts...)
+	stateOfTheWorld, err := controllers.NewPolicyMachineryController(mgr, dynamicClient, log.Log, opts...)
 	if err != nil {
 		setupLog.Error(err, "unable to setup policy controller")
 		os.Exit(1)

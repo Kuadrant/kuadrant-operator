@@ -1607,8 +1607,8 @@ spec:
         - /manager
         env:
         - name: RELATED_IMAGE_LIMITADOR
-          value: quay.io/kuadrant/limitador:v2.7.0
-        image: quay.io/kuadrant/limitador-operator:v0.20.0
+          value: quay.io/kuadrant/limitador:v2.7.1
+        image: quay.io/kuadrant/limitador-operator:v0.20.1
         livenessProbe:
           httpGet:
             path: /healthz

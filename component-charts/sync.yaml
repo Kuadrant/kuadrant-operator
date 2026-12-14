@@ -14,19 +14,19 @@ components:
     repo: Kuadrant/dns-operator
     chart-path: charts/dns-operator
     tracked-branch: release-0.18
-    ref: 428b4ff00e0a0dcc203dd569b2e5c8cbb69f7679
+    ref: b97b47214b5781eb3335cb506f7cf05e68e27421
     auto-merge: false
   authorino-operator:
     repo: Kuadrant/authorino-operator
     chart-path: charts/authorino-operator
     tracked-branch: release-0.27
-    ref: a26f78c961522b6e63fc30be1eaf20253dfbf02d
+    ref: d10c0ed17e47fffcfd3575dad27b0c217ff31122
     auto-merge: false
   limitador-operator:
     repo: Kuadrant/limitador-operator
     chart-path: charts/limitador-operator
     tracked-branch: release-0.20
-    ref: 803fbbacc233458812a85107e5ead66330fc7234
+    ref: 352ede1c3b5f1480a7078b51133eba955f796bfa
     auto-merge: false
   mcp-gateway:
     repo: Kuadrant/mcp-gateway

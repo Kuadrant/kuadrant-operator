@@ -1,16 +1,16 @@
 kuadrant-operator:
-  version: "1.6.1"
+  version: "1.6.2-rc1"
 olm:
   channels:
     - "stable"
   default-channel: "stable"
 dependencies:
-  authorino: "0.28.1"
-  authorino-operator: "0.27.1"
-  console-plugin: "0.7.3"
-  developer-portal-controller: "0.3.2"
-  dns-operator: "0.18.1"
-  mcp-gateway: "1.1.1"
-  limitador: "2.7.0"
-  limitador-operator: "0.20.0"
+  authorino: "0.28.2"
+  authorino-operator: "0.27.2"
+  console-plugin: "0.7.5"
+  developer-portal-controller: "0.3.3"
+  dns-operator: "0.18.2"
+  mcp-gateway: "1.2.0"
+  limitador: "2.7.1"
+  limitador-operator: "0.20.1"
   wasm-shim: "0.15.1"

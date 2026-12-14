@@ -48,13 +48,16 @@ import (
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/env"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -71,6 +74,7 @@ import (
 	"github.com/kuadrant/kuadrant-operator/internal/metrics"
 	kuadrantOtel "github.com/kuadrant/kuadrant-operator/internal/otel"
 	"github.com/kuadrant/kuadrant-operator/internal/trace"
+	"github.com/kuadrant/kuadrant-operator/internal/utils"
 	"github.com/kuadrant/kuadrant-operator/internal/wasm"
 	//+kubebuilder:scaffold:imports
 )
@@ -265,6 +269,8 @@ func main() {
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "f139389e.kuadrant.io",
 		// Restrict caching secrets to operator namespace
+		// Only types whose CRDs are always installed belong here: a missing type makes the
+		// manager fail to start. Optional ones go through addOptionalCacheFilters.
 		Cache: cache.Options{
 			ByObject: map[client.Object]cache.ByObject{
 				&appsv1.Deployment{}: {
@@ -288,12 +294,6 @@ func main() {
 				&networkingv1.NetworkPolicy{}: {
 					Label: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "kuadrant-operator"}),
 				},
-				&monitoringv1.PodMonitor{}: {
-					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
-				},
-				&monitoringv1.ServiceMonitor{}: {
-					Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"}),
-				},
 				&corev1.Service{}: {
 					Namespaces: map[string]cache.Config{
 						operatorNamespace: {},
@@ -302,14 +302,21 @@ func main() {
 				&corev1.ServiceAccount{}: {
 					Label: labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "kuadrant-operator"}),
 				},
-				&istionetworkingv1alpha3.EnvoyFilter{}: {
-					Label: labels.SelectorFromSet(labels.Set{"kuadrant.io/managed": "true"}),
-				},
 			},
 		},
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
+
+	skipped, err := addOptionalCacheFilters(restConfig, options.Cache.ByObject)
+	if err != nil {
+		setupLog.Error(err, "unable to configure cache filters for optional CRDs")
+		os.Exit(1)
+	}
+	for _, gvk := range skipped {
+		setupLog.Info("CRD not installed, skipping cache filter", "gvk", gvk.String())
+	}
+
 	ctx := ctrl.SetupSignalHandler()
 
 	cpLogger := setupLog.WithName("controlplane")
@@ -377,4 +384,42 @@ func main() {
 		setupLog.Error(err, "unable to start stateOfTheWorld controller")
 		os.Exit(1)
 	}
+}
+
+// addOptionalCacheFilters adds label-filtered cache entries for types whose CRDs
+// may not be installed (prometheus operator, istio), only when they are present.
+// returns the kinds that were skipped.
+func addOptionalCacheFilters(restConfig *rest.Config, byObject map[client.Object]cache.ByObject) ([]schema.GroupVersionKind, error) {
+	httpClient, err := rest.HTTPClientFor(restConfig)
+	if err != nil {
+		return nil, err
+	}
+	restMapper, err := apiutil.NewDynamicRESTMapper(restConfig, httpClient)
+	if err != nil {
+		return nil, err
+	}
+
+	observabilityFilter := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{kuadrant.ObservabilityLabel: "true"})}
+	optional := []struct {
+		obj    client.Object
+		gvk    schema.GroupVersionKind
+		filter cache.ByObject
+	}{
+		{&monitoringv1.PodMonitor{}, monitoringv1.SchemeGroupVersion.WithKind(monitoringv1.PodMonitorsKind), observabilityFilter},
+		{&monitoringv1.ServiceMonitor{}, monitoringv1.SchemeGroupVersion.WithKind(monitoringv1.ServiceMonitorsKind), observabilityFilter},
+		{&istionetworkingv1alpha3.EnvoyFilter{}, istionetworkingv1alpha3.SchemeGroupVersion.WithKind("EnvoyFilter"), cache.ByObject{Label: labels.SelectorFromSet(labels.Set{"kuadrant.io/managed": "true"})}},
+	}
+	var skipped []schema.GroupVersionKind
+	for _, o := range optional {
+		installed, err := utils.IsCRDInstalled(restMapper, o.gvk.Group, o.gvk.Kind, o.gvk.Version)
+		if err != nil {
+			return nil, err
+		}
+		if !installed {
+			skipped = append(skipped, o.gvk)
+			continue
+		}
+		byObject[o.obj] = o.filter
+	}
+	return skipped, nil
 }

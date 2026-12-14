@@ -38,5 +38,5 @@ components:
     repo: Kuadrant/developer-portal-controller
     chart-path: charts/developer-portal-controller
     tracked-branch: release-0.3
-    ref: fbfdf6556d31631697706f445153c836bc9d594e
+    ref: 257d8f52b08852aaeb5edb85be0acd75245fb8ae
     auto-merge: false

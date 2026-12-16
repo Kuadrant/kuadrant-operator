@@ -221,8 +221,8 @@ image: quay.io/kuadrant/limitador-operator:v0.12.0
 - [Operatorhub Community Operators](https://github.com/k8s-operatorhub/community-operators)
 - [Openshift Community Operators](http://github.com/redhat-openshift-ecosystem/community-operators-prod)
 
-Open a PR on each index catalog ([example](https://github.com/redhat-openshift-ecosystem/community-operators-prod/pull/1595) |
-[docs](https://redhat-openshift-ecosystem.github.io/community-operators-prod/operator-release-process/)).
+Open a PR on each index catalog ([example](https://redhat-openshift-ecosystem.github.io/operator-pipelines/users/contributing-via-pr/) |
+[docs](https://redhat-openshift-ecosystem.github.io/operator-pipelines/users/contributing-via-pr/)).
 
 The usual steps are:
 

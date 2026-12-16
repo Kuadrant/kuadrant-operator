@@ -494,6 +494,6 @@ kubectl get authpolicy <policy-name> -o yaml | grep -A 5 selector
 - [AuthPolicy API reference](../reference/authpolicy.md) - Complete AuthPolicy CRD specification
 - [RFC 0015: X.509 Client Certificate Authentication](https://github.com/Kuadrant/architecture/blob/main/rfcs/0015-x509-client-cert-authpolicy.md) - Design document and architectural decisions
 - [Authorino X.509 authentication](https://docs.kuadrant.io/latest/authorino/docs/features/#x509-client-certificate-authentication-authenticationx509) - Detailed Authorino feature documentation
-- [Gateway API v1.5 TLS Frontend Validation](https://gateway-api.sigs.k8s.io/api-types/gateway/#gateway-api-v1-TLSFrontendValidation) - Gateway API specification
+- [Gateway API v1.5 TLS Frontend Validation](https://gateway-api.sigs.k8s.io/reference/api-spec/1.5/spec/#frontendtlsconfig) - Gateway API specification
 - [Envoy XFCC header specification](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/headers#x-forwarded-client-cert) - Envoy documentation on XFCC header format and usage
 - [RFC 9440: Client-Cert HTTP Header Field](https://www.rfc-editor.org/rfc/rfc9440.html) - Client-Cert header specification

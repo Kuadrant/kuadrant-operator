@@ -4,7 +4,7 @@ This guide covers setting up an Istio egress gateway with Kuadrant and applying 
 
 ## Prerequisites
 
-- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](/latest/getting-started) guide.
+- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide.
 
 Set up the egress gateway infrastructure:
 

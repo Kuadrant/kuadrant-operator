@@ -11,7 +11,7 @@
 
 | **Field**   | **Type**                                                                                                                                    | **Required** | **Description**                                                                                                                                                                             |
 |-------------|---------------------------------------------------------------------------------------------------------------------------------------------|--------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `targetRef` | [LocalPolicyTargetReferenceWithSectionName](#localpolicytargetreferencewithsectionname) | Yes          | Reference to a Kubernetes resource that the policy attaches to. For more [info](https://gateway-api.sigs.k8s.io/reference/spec/#localpolicytargetreferencewithsectionname)                                                                                                                              |
+| `targetRef` | [LocalPolicyTargetReferenceWithSectionName](#localpolicytargetreferencewithsectionname) | Yes          | Reference to a Kubernetes resource that the policy attaches to. For more [info](https://gateway-api.sigs.k8s.io/reference/api-types/policy/)                                                                                                                              |
 | `defaults`  | [MergeableTokenRateLimitPolicySpec](#mergeabletokenratelimitpolicyspec)                                                                                     | No           | Default limit definitions. This field is mutually exclusive with the `limits` field                                                                                                         |
 | `overrides` | [MergeableTokenRateLimitPolicySpec](#mergeabletokenratelimitpolicyspec)                                                                                     | No           | Overrides limit definitions. This field is mutually exclusive with the `limits` field and `defaults` field. This field is only allowed for policies targeting `Gateway` in `targetRef.kind` |
 | `limits`    | Map<String: [TokenLimit](#tokenlimit)>                                                                                                                | No           | Limit definitions. This field is mutually exclusive with the [`defaults`](#mergeabletokenratelimitpolicyspec) field                                                                                 |
@@ -117,7 +117,7 @@ limits:
 
 ## TokenRateLimitPolicyStatus
 
-The status object for TokenRateLimitPolicy follows the [PolicyStatus](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1alpha2.PolicyStatus) pattern from Gateway API.
+The status object for TokenRateLimitPolicy follows the [PolicyStatus](https://gateway-api.sigs.k8s.io/reference/api-types/policy/) pattern from Gateway API.
 
 | **Field**      | **Type**                              | **Description**                                           |
 |----------------|---------------------------------------|-----------------------------------------------------------|

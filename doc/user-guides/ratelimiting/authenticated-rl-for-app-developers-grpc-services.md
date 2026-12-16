@@ -8,7 +8,7 @@ This guide walks through configuring authenticated rate limiting for a gRPC serv
 
 ## Prerequisites
 
-- Kubernetes cluster with the Kuadrant operator installed, and an instance of Kuadrant running in the cluster. See our [Getting Started](/latest/getting-started) guide for more information.
+- Kubernetes cluster with the Kuadrant operator installed, and an instance of Kuadrant running in the cluster. See our [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide for more information.
 - [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl) command line tool.
 - [grpcurl](https://github.com/fullstorydev/grpcurl) for testing gRPC endpoints.
 
@@ -83,7 +83,7 @@ kubectl get pods -l app=grpcbin -n ${KUADRANT_GRPC_NS}
 
 ### Create a GRPCRoute with named sections
 
-Create a GRPCRoute with named rules that use GRPCRoute `matches` to separate traffic by method. Each rule uses a [`GRPCMethodMatch`](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.GRPCMethodMatch) to match a specific service and method:
+Create a GRPCRoute with named rules that use GRPCRoute `matches` to separate traffic by method. Each rule uses a [`GRPCMethodMatch`](https://gateway-api.sigs.k8s.io/reference/api-spec/main/spec/#grpcmethodmatch) to match a specific service and method:
 
 ```bash
 kubectl apply -f - <<EOF

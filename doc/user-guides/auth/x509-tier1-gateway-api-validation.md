@@ -553,6 +553,6 @@ kubectl logs -n gateway-system -l istio=ingressgateway
 - [X.509 Authentication User Guides](x509-authentication.md) - Choose the right tier for your needs
 - [Tier 2 Guide](x509-tier2-provider-specific.md) - Alternative for older Gateway API versions
 - [AuthPolicy API Reference](../../reference/authpolicy.md) - Complete API specification
-- [Gateway API v1.5 TLS Frontend Validation](https://gateway-api.sigs.k8s.io/api-types/gateway/#gateway-api-v1-TLSFrontendValidation)
+- [Gateway API v1.5 TLS Frontend Validation](https://gateway-api.sigs.k8s.io/reference/api-types/gateway/)
 - [Envoy XFCC Header Documentation](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_conn_man/headers#x-forwarded-client-cert)
 - [Authorino X.509 Authentication](https://docs.kuadrant.io/latest/authorino/docs/features/#x509-client-certificate-authentication-authenticationx509)

@@ -56,7 +56,21 @@ helm install kuadrant-operator kuadrant/kuadrant-operator \
 
 ### Parameters
 
-**Coming soon!** At the moment, there's no configuration parameters exposed.
+| Name                                  | Description                                                            | Default                                                              |
+|---------------------------------------|------------------------------------------------------------------------|----------------------------------------------------------------------|
+| `controllerManager.resources`         | Resource requests and limits for the kuadrant-operator manager container | `{"limits":{"cpu":"200m","memory":"500Mi"},"requests":{"cpu":"200m","memory":"350Mi"}}` |
+
+Example raising the operator resources:
+
+```sh
+helm install kuadrant-operator kuadrant/kuadrant-operator \
+ --create-namespace \
+ --namespace kuadrant-system \
+ --set controllerManager.resources.limits.cpu=500m \
+ --set controllerManager.resources.limits.memory=1Gi
+```
+
+The defaults are generated from `config/manager/manager.yaml` by `make helm-build`.
 
 ## Usage
 

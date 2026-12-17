@@ -1,5 +1,16 @@
 # The Kuadrant Custom Resource Definition (CRD)
 
+## Which Kuadrant CR is used
+
+The operator uses a single `Kuadrant` CR, and creates Authorino, Limitador and the AuthConfigs in its namespace. It only uses a `Kuadrant` CR in the trusted namespace, and ignores `Kuadrant` CRs in any other namespace:
+
+- the namespace in the `KUADRANT_NAMESPACE` environment variable of the operator, if set;
+- otherwise the namespace recorded in the `kuadrant-trusted-namespace` ConfigMap, under the `namespace` key, in the operator's namespace.
+
+If neither is set, the operator records the namespace of the oldest `Kuadrant` CR in that ConfigMap: on upgrade, the CR that was already in use; on a new install, the first one created. Create your `Kuadrant` CR before giving other users access to the cluster, or set `KUADRANT_NAMESPACE`.
+
+To move Kuadrant to another namespace, set `KUADRANT_NAMESPACE` (with OLM, in the Subscription's `spec.config.env`), or edit the ConfigMap and restart the operator.
+
 ## kuadrant
 
 | **Field** | **Type**                          | **Required** | **Description**                      |

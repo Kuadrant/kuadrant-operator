@@ -375,6 +375,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Determine which namespace's Kuadrant CR is honoured before any reconciliation runs.
+	if err := controllers.ResolveTrustedKuadrantNamespace(ctx, dynamicClient, operatorNamespace, setupLog); err != nil {
+		setupLog.Error(err, "unable to determine the trusted Kuadrant namespace")
+		os.Exit(1)
+	}
+
 	stateOfTheWorld, err := controllers.NewPolicyMachineryController(mgr, dynamicClient, log.Log, opts...)
 	if err != nil {
 		setupLog.Error(err, "unable to setup policy controller")

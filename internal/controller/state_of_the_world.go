@@ -957,6 +957,7 @@ func initWorkflow(client *dynamic.DynamicClient) *controller.Workflow {
 		Precondition: traceReconcileFunc("init.event_logger", NewEventLogger().Log),
 		Tasks: []controller.ReconcileFunc{
 			traceReconcileFunc("init.topology_reconciler", NewTopologyReconciler(client, operatorNamespace).Reconcile),
+			traceReconcileFunc("init.trusted_kuadrant_namespace", NewTrustedKuadrantNamespacePinner(client, operatorNamespace).Reconcile),
 		},
 	}
 }
@@ -1002,7 +1003,7 @@ func GetKuadrantFromTopology(topology *machinery.Topology, state *sync.Map) *kua
 	}
 	kuadrants := lo.FilterMap(topology.Objects().Roots(), func(root machinery.Object, _ int) (controller.Object, bool) {
 		o, isSortable := root.(controller.Object)
-		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && o.GetDeletionTimestamp() == nil
+		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && o.GetDeletionTimestamp() == nil && isTrustedKuadrant(o.GetNamespace())
 	})
 	if len(kuadrants) == 0 {
 		return nil
@@ -1018,7 +1019,7 @@ func GetKuadrantFromTopology(topology *machinery.Topology, state *sync.Map) *kua
 func GetKuadrantFromTopologyDuringDeletion(topology *machinery.Topology) *kuadrantv1beta1.Kuadrant {
 	kuadrants := lo.FilterMap(topology.Objects().Roots(), func(root machinery.Object, _ int) (controller.Object, bool) {
 		o, isSortable := root.(controller.Object)
-		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind
+		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && isTrustedKuadrant(o.GetNamespace())
 	})
 	if len(kuadrants) == 0 {
 		return nil

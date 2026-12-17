@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
 )
@@ -36,7 +37,7 @@ func newTestTrustedNamespaceConfigMap(namespace string) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
 		ObjectMeta: metav1.ObjectMeta{Name: TrustedKuadrantNamespaceConfigMapName, Namespace: testOperatorNamespace},
-		Data:       map[string]string{TrustedKuadrantNamespaceConfigMapKey: namespace},
+		Data:       map[string]string{trustedKuadrantNamespaceConfigMapKey: namespace},
 	}
 }
 
@@ -74,8 +75,8 @@ func recordedTrustedNamespace(t *testing.T, client *dynamicfake.FakeDynamicClien
 }
 
 func resetTrustedKuadrantNamespace() {
-	trustedKuadrantNamespace.Store(nil)
-	trustedKuadrantNamespacePersisted.Store(false)
+	pinnedKuadrantNamespace.Store(nil)
+	pinnedKuadrantNamespacePersisted.Store(false)
 }
 
 func resetPin(t *testing.T) {
@@ -131,7 +132,7 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
-		if ns, pinned := TrustedKuadrantNamespace(); !pinned || ns != "configured" {
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "configured" {
 			t.Errorf("pinned %q (%v), want %q", ns, pinned, "configured")
 		}
 		if ns, _ := recordedTrustedNamespace(t, client); ns != "recorded" {
@@ -146,7 +147,7 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
-		if ns, pinned := TrustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
 			t.Errorf("pinned %q (%v), want %q", ns, pinned, "kuadrant-system")
 		}
 	})
@@ -158,7 +159,7 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
-		if ns, pinned := TrustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
 			t.Errorf("pinned %q (%v), want %q", ns, pinned, "kuadrant-system")
 		}
 		if ns, found := recordedTrustedNamespace(t, client); !found || ns != "kuadrant-system" {
@@ -176,7 +177,7 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
-		if ns, _ := TrustedKuadrantNamespace(); ns != "kuadrant-system" {
+		if ns, _ := trustedKuadrantNamespace(); ns != "kuadrant-system" {
 			t.Errorf("pinned %q, want %q", ns, "kuadrant-system")
 		}
 	})
@@ -188,7 +189,7 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
 			t.Fatal(err)
 		}
-		if _, pinned := TrustedKuadrantNamespace(); pinned {
+		if _, pinned := trustedKuadrantNamespace(); pinned {
 			t.Error("expected no pin")
 		}
 		if _, found := recordedTrustedNamespace(t, client); found {
@@ -212,7 +213,7 @@ func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 	t.Run("pins the first Kuadrant CR and keeps it when an older one appears elsewhere", func(t *testing.T) {
 		resetPin(t)
 		client := newTestDynamicClient(t)
-		pinner := NewTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
 		platform := newTestKuadrant("kuadrant-system", 20)
 
 		if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t, platform), nil, nil); err != nil {
@@ -236,10 +237,10 @@ func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 		resetPin(t)
 		client := newTestDynamicClient(t)
 
-		if err := NewTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+		if err := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if _, pinned := TrustedKuadrantNamespace(); pinned {
+		if _, pinned := trustedKuadrantNamespace(); pinned {
 			t.Error("expected no pin")
 		}
 	})
@@ -248,11 +249,42 @@ func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 		resetPin(t)
 		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system"))
 
-		if err := NewTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(ctx, nil, newTestKuadrantTopology(t, newTestKuadrant("tenant", 1)), nil, nil); err != nil {
+		if err := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(ctx, nil, newTestKuadrantTopology(t, newTestKuadrant("tenant", 1)), nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		if ns, _ := TrustedKuadrantNamespace(); ns != "kuadrant-system" {
+		if ns, _ := trustedKuadrantNamespace(); ns != "kuadrant-system" {
 			t.Errorf("pinned %q, want %q", ns, "kuadrant-system")
 		}
 	})
+}
+
+func TestKuadrantWatcherPredicateDropsUntrustedNamespaces(t *testing.T) {
+	resetPin(t)
+	p := getKuadrantWatcherPredicate()
+	trusted := newTestKuadrant("kuadrant-system", 1)
+	tenant := newTestKuadrant("tenant", 1)
+	tenantChanged := tenant.DeepCopy()
+	tenantChanged.Generation = 2
+
+	// Without a pin every namespace is let through, so the first CR can be pinned.
+	if !p.Create(event.TypedCreateEvent[*kuadrantv1beta1.Kuadrant]{Object: tenant}) {
+		t.Error("unpinned: create must pass")
+	}
+
+	setTrustedKuadrantNamespace("kuadrant-system", true)
+	if !p.Create(event.TypedCreateEvent[*kuadrantv1beta1.Kuadrant]{Object: trusted}) {
+		t.Error("create in the trusted namespace must pass")
+	}
+	if p.Create(event.TypedCreateEvent[*kuadrantv1beta1.Kuadrant]{Object: tenant}) {
+		t.Error("create in an untrusted namespace must be dropped")
+	}
+	if p.Update(event.TypedUpdateEvent[*kuadrantv1beta1.Kuadrant]{ObjectOld: tenant, ObjectNew: tenantChanged}) {
+		t.Error("update in an untrusted namespace must be dropped")
+	}
+	if p.Generic(event.TypedGenericEvent[*kuadrantv1beta1.Kuadrant]{Object: tenant}) {
+		t.Error("generic event in an untrusted namespace must be dropped")
+	}
+	if !p.Delete(event.TypedDeleteEvent[*kuadrantv1beta1.Kuadrant]{Object: tenant}) {
+		t.Error("delete must pass so the CR leaves the topology")
+	}
 }

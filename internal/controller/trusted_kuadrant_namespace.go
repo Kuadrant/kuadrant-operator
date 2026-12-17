@@ -49,25 +49,25 @@ const (
 	// namespace, that records the trusted namespace when EnvKuadrantNamespace is unset.
 	TrustedKuadrantNamespaceConfigMapName = "kuadrant-trusted-namespace"
 
-	// TrustedKuadrantNamespaceConfigMapKey is the ConfigMap data key holding the namespace.
-	TrustedKuadrantNamespaceConfigMapKey = "namespace"
+	// trustedKuadrantNamespaceConfigMapKey is the ConfigMap data key holding the namespace.
+	trustedKuadrantNamespaceConfigMapKey = "namespace"
 )
 
-// trustedKuadrantNamespace holds the pinned namespace. nil means nothing is
+// pinnedKuadrantNamespace holds the pinned namespace. nil means nothing is
 // pinned yet, in which case the oldest Kuadrant CR is selected and pinned.
-var trustedKuadrantNamespace atomic.Pointer[string]
+var pinnedKuadrantNamespace atomic.Pointer[string]
 
-// trustedKuadrantNamespacePersisted reports whether the pinned namespace is
+// pinnedKuadrantNamespacePersisted reports whether the pinned namespace is
 // stored in the ConfigMap (or comes from the environment), so that a failed
 // write is retried on the next reconciliation.
-var trustedKuadrantNamespacePersisted atomic.Bool
+var pinnedKuadrantNamespacePersisted atomic.Bool
 
 // pinMutex serialises pinning, so concurrent reconciliations pin a single namespace.
 var pinMutex sync.Mutex
 
-// TrustedKuadrantNamespace returns the pinned namespace, if any.
-func TrustedKuadrantNamespace() (string, bool) {
-	ns := trustedKuadrantNamespace.Load()
+// trustedKuadrantNamespace returns the pinned namespace, if any.
+func trustedKuadrantNamespace() (string, bool) {
+	ns := pinnedKuadrantNamespace.Load()
 	if ns == nil {
 		return "", false
 	}
@@ -75,13 +75,13 @@ func TrustedKuadrantNamespace() (string, bool) {
 }
 
 func setTrustedKuadrantNamespace(namespace string, persisted bool) {
-	trustedKuadrantNamespace.Store(&namespace)
-	trustedKuadrantNamespacePersisted.Store(persisted)
+	pinnedKuadrantNamespace.Store(&namespace)
+	pinnedKuadrantNamespacePersisted.Store(persisted)
 }
 
 // isTrustedKuadrant reports whether a Kuadrant CR in namespace may be honoured.
 func isTrustedKuadrant(namespace string) bool {
-	trusted, pinned := TrustedKuadrantNamespace()
+	trusted, pinned := trustedKuadrantNamespace()
 	return !pinned || namespace == trusted
 }
 
@@ -131,31 +131,34 @@ func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interfa
 	return nil
 }
 
-// TrustedKuadrantNamespacePinner pins the trusted namespace when the first
+// trustedKuadrantNamespacePinner pins the trusted namespace when the first
 // Kuadrant CR appears, and retries writing the ConfigMap if an earlier write failed.
-type TrustedKuadrantNamespacePinner struct {
+type trustedKuadrantNamespacePinner struct {
 	client            dynamic.Interface
 	operatorNamespace string
+	// writeFailureLogged keeps a persistently failing write from logging an
+	// error on every reconciliation.
+	writeFailureLogged atomic.Bool
 }
 
-func NewTrustedKuadrantNamespacePinner(client dynamic.Interface, operatorNamespace string) *TrustedKuadrantNamespacePinner {
-	return &TrustedKuadrantNamespacePinner{client: client, operatorNamespace: operatorNamespace}
+func newTrustedKuadrantNamespacePinner(client dynamic.Interface, operatorNamespace string) *trustedKuadrantNamespacePinner {
+	return &trustedKuadrantNamespacePinner{client: client, operatorNamespace: operatorNamespace}
 }
 
-func (p *TrustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []controller.ResourceEvent, topology *machinery.Topology, _ error, _ *sync.Map) error {
-	if trustedKuadrantNamespacePersisted.Load() {
+func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []controller.ResourceEvent, topology *machinery.Topology, _ error, _ *sync.Map) error {
+	if pinnedKuadrantNamespacePersisted.Load() {
 		return nil
 	}
 
 	pinMutex.Lock()
 	defer pinMutex.Unlock()
-	if trustedKuadrantNamespacePersisted.Load() {
+	if pinnedKuadrantNamespacePersisted.Load() {
 		return nil
 	}
 
-	logger := controller.LoggerFromContext(ctx).WithName("TrustedKuadrantNamespacePinner")
+	logger := controller.LoggerFromContext(ctx).WithName("trustedKuadrantNamespacePinner")
 
-	candidate, pinned := TrustedKuadrantNamespace()
+	candidate, pinned := trustedKuadrantNamespace()
 	if !pinned {
 		// Do not pass the state: the selection must not be cached before the pin is set.
 		kuadrant := GetKuadrantFromTopology(topology, nil)
@@ -169,7 +172,11 @@ func (p *TrustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []cont
 	if err != nil {
 		// Keep honouring the candidate in this process; the write is retried.
 		setTrustedKuadrantNamespace(candidate, false)
-		logger.Error(err, "failed to record the trusted Kuadrant namespace; will retry", "namespace", candidate)
+		if p.writeFailureLogged.CompareAndSwap(false, true) {
+			logger.Error(err, "failed to record the trusted Kuadrant namespace; will retry", "namespace", candidate)
+		} else {
+			logger.V(1).Info("still failing to record the trusted Kuadrant namespace", "namespace", candidate, "error", err.Error())
+		}
 		return nil
 	}
 	logger.Info("recorded the trusted Kuadrant namespace", "namespace", ns, "configmap", fmt.Sprintf("%s/%s", p.operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
@@ -189,7 +196,7 @@ func pinTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, 
 				"app.kubernetes.io/part-of":    "kuadrant",
 			},
 		},
-		Data: map[string]string{TrustedKuadrantNamespaceConfigMapKey: namespace},
+		Data: map[string]string{trustedKuadrantNamespaceConfigMapKey: namespace},
 	}
 	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cm)
 	if err != nil {
@@ -211,7 +218,7 @@ func pinTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, 
 		return "", err
 	}
 	if !found {
-		return "", fmt.Errorf("ConfigMap %s/%s exists but has no %q entry", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, TrustedKuadrantNamespaceConfigMapKey)
+		return "", fmt.Errorf("ConfigMap %s/%s exists but has no %q entry", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, trustedKuadrantNamespaceConfigMapKey)
 	}
 	setTrustedKuadrantNamespace(recorded, true)
 	return recorded, nil
@@ -225,13 +232,13 @@ func readTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface,
 		}
 		return "", false, fmt.Errorf("failed to read ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
 	}
-	ns, found, err := unstructured.NestedString(obj.Object, "data", TrustedKuadrantNamespaceConfigMapKey)
+	ns, found, err := unstructured.NestedString(obj.Object, "data", trustedKuadrantNamespaceConfigMapKey)
 	if err != nil {
 		return "", false, err
 	}
 	ns = strings.TrimSpace(ns)
 	if !found || ns == "" {
-		return "", false, errors.New("the trusted Kuadrant namespace ConfigMap has an empty " + TrustedKuadrantNamespaceConfigMapKey + " entry")
+		return "", false, errors.New("the trusted Kuadrant namespace ConfigMap has an empty " + trustedKuadrantNamespaceConfigMapKey + " entry")
 	}
 	return ns, true, nil
 }

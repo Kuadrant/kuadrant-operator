@@ -789,6 +789,7 @@ func (b *BootOptionsBuilder) getExtensionsOptions() []controller.ControllerOptio
 		b.logger.Error(err, "failed to create extension manager")
 		return opts
 	}
+	extManager.SetKuadrantFilter(isTrustedKuadrant)
 	extManager.SetChangeNotifier(extManager.TriggerReconciliation)
 
 	opts = append(opts, controller.WithRunnable(
@@ -801,8 +802,21 @@ func (b *BootOptionsBuilder) getExtensionsOptions() []controller.ControllerOptio
 }
 
 func getKuadrantWatcherPredicate() ctrlruntimepredicate.TypedPredicate[*kuadrantv1beta1.Kuadrant] {
+	// Events from Kuadrant CRs in untrusted namespaces are dropped: those CRs are
+	// ignored, and their changes must not trigger cluster-wide reconciliations.
+	// Deletions are let through so that CRs seen before the namespace was pinned
+	// leave the topology.
 	return ctrlruntimepredicate.TypedFuncs[*kuadrantv1beta1.Kuadrant]{
+		CreateFunc: func(e event.TypedCreateEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			return isTrustedKuadrant(e.Object.GetNamespace())
+		},
+		GenericFunc: func(e event.TypedGenericEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			return isTrustedKuadrant(e.Object.GetNamespace())
+		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			if !isTrustedKuadrant(e.ObjectNew.GetNamespace()) {
+				return false
+			}
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
 				return true
 			}
@@ -957,7 +971,7 @@ func initWorkflow(client *dynamic.DynamicClient) *controller.Workflow {
 		Precondition: traceReconcileFunc("init.event_logger", NewEventLogger().Log),
 		Tasks: []controller.ReconcileFunc{
 			traceReconcileFunc("init.topology_reconciler", NewTopologyReconciler(client, operatorNamespace).Reconcile),
-			traceReconcileFunc("init.trusted_kuadrant_namespace", NewTrustedKuadrantNamespacePinner(client, operatorNamespace).Reconcile),
+			traceReconcileFunc("init.trusted_kuadrant_namespace", newTrustedKuadrantNamespacePinner(client, operatorNamespace).Reconcile),
 		},
 	}
 }

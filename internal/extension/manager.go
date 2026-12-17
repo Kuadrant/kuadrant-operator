@@ -78,6 +78,9 @@ type Manager struct {
 	extensionServer  *grpc.Server
 	extensionPort    int
 	reaperStop       chan struct{}
+	// kuadrantFilter reports whether a Kuadrant CR in the given namespace is
+	// honoured by the operator. Nil means every namespace.
+	kuadrantFilter func(namespace string) bool
 }
 
 type Extension interface {
@@ -399,6 +402,14 @@ func (m *Manager) SetChangeNotifier(notifier ChangeNotifier) {
 	}
 }
 
+// SetKuadrantFilter restricts TriggerReconciliation to Kuadrant CRs the
+// operator honours. The trigger annotations carry details about policies in
+// other namespaces, so they must not be written to Kuadrant CRs that other
+// users control.
+func (m *Manager) SetKuadrantFilter(filter func(namespace string) bool) {
+	m.kuadrantFilter = filter
+}
+
 func (m *Manager) TriggerReconciliation(reason string) error {
 	logger := m.logger.WithName("TriggerReconciliation")
 	logger.V(1).Info("triggering reconciliation", "reason", reason)
@@ -414,6 +425,9 @@ func (m *Manager) TriggerReconciliation(reason string) error {
 
 	for _, kuadrant := range kuadrantList.Items {
 		if kuadrant.GetDeletionTimestamp() != nil {
+			continue
+		}
+		if m.kuadrantFilter != nil && !m.kuadrantFilter(kuadrant.GetNamespace()) {
 			continue
 		}
 

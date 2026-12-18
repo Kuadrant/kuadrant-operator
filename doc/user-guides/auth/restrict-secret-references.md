@@ -36,21 +36,16 @@ kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gatew
   ($trusted | split(",")) as $t
   | .items[]
   | select(.metadata.namespace as $ns | $t | index($ns) | not)
-  | select(([.spec | paths as $p | getpath($p) as $v | $p[-1] as $k
-        | select((($k == "credentialsRef" or $k == "sharedSecretRef" or $k == "clientSecretRef")
-                  and ($v | type == "object" and has("name")))
-              or ($k == "signingKeyRefs" and ($v | type == "array" and length > 0)))] | length > 0)
-      or ([.spec | .. | objects | select(.allNamespaces? == true)] | length > 0))
+  | select([.spec | paths as $p | getpath($p) as $v | $p[-1] as $k
+      | select((($k == "credentialsRef" or $k == "sharedSecretRef" or $k == "clientSecretRef")
+                and ($v | type == "object" and has("name")))
+            or ($k == "signingKeyRefs" and ($v | type == "array" and length > 0))
+            or ($k == "allNamespaces" and ($p[-2] == "apiKey" or $p[-2] == "x509") and $v == true))]
+    | length > 0)
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
-Review each result and delete the AuthPolicies you did not expect. An AuthPolicy can only target a Gateway or route in its own namespace, so a rule you want to keep cannot simply be moved to a trusted namespace. Either add its namespace to the trusted namespaces, if it meets the condition in step 1, or rewrite the rule without the Secret reference.
-
-If an AuthPolicy you did not expect is listed, rotate the Secrets it references only after Kuadrant has removed its rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and until then a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig:
-
-```sh
-kubectl get authconfigs -n kuadrant-system -o yaml | grep -c 'https://unexpected.example.com'
-```
+Review each result. An AuthPolicy can only target a Gateway or route in its own namespace, so a rule you want to keep cannot simply be moved to a trusted namespace. Either add its namespace to the trusted namespaces, if it meets the condition in step 1, or rewrite the rule without the Secret reference. You remove the AuthPolicies you did not expect in [step 5](#5-remove-unexpected-authpolicies), once the admission policy is in place.
 
 ## 3. Create the ValidatingAdmissionPolicy
 
@@ -151,9 +146,17 @@ EOF
 
 To change the trusted namespaces later, edit this binding. No restart is needed.
 
-Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secrets) again now that the binding is in place. An AuthPolicy created or changed between the first audit and the binding is not rejected afterwards, and keeps working until you remove it.
+## 5. Remove unexpected AuthPolicies
 
-## 5. Verify
+Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secrets) again. It now also lists any AuthPolicy created or changed between the first audit and the binding; the admission policy does not reject those afterwards. Delete the AuthPolicies you did not expect.
+
+Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig:
+
+```sh
+kubectl get authconfigs -n kuadrant-system -o yaml | grep -c 'https://unexpected.example.com'
+```
+
+## 6. Verify
 
 In a namespace that is not trusted, a server-side dry run of an AuthPolicy with a `sharedSecretRef` is rejected:
 

@@ -3,12 +3,14 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/kuadrant/policy-machinery/controller"
 	"github.com/kuadrant/policy-machinery/machinery"
+	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 )
@@ -41,6 +43,10 @@ type ReconciliationError struct {
 	FirstSeen    time.Time               // When first recorded
 	LastSeen     time.Time               // When last attempted
 	RetryCount   int                     // Number of retry attempts
+
+	// Events of the reconciliation that first recorded the error. Retries replay them, so that Source runs again
+	// even if the reconciliation that schedules the retry was triggered by events Source does not subscribe to.
+	Events []controller.ResourceEvent
 }
 
 // Key returns a unique identifier for this error
@@ -254,7 +260,8 @@ func (t *PersistentErrorTracker) UpdateFromRegistry(registry *ErrorRegistry) {
 
 	// Remove errors that were not seen in this reconciliation, provided their source ran
 	// (they were successfully resolved). Errors whose source did not run in this
-	// reconciliation, e.g. because it was triggered by an unrelated event, are left untouched.
+	// reconciliation, e.g. because it was triggered by an unrelated event, are left untouched,
+	// and retries replay their Events so that their source runs again.
 	for key, err := range t.errors {
 		if !currentKeys[key] && registry.WasReconciled(err.Source) {
 			t.logger.Info("non-blocking error resolved",
@@ -288,6 +295,36 @@ func (t *PersistentErrorTracker) ShouldRequeue() time.Duration {
 	}
 
 	return minDelay
+}
+
+// RetryEvents returns the events to replay in a retry reconciliation, i.e. the events of the reconciliations that
+// first recorded the tracked errors, without duplicates. Replaying them runs the source of every tracked error again.
+func (t *PersistentErrorTracker) RetryEvents() []controller.ResourceEvent {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	events := lo.FlatMap(lo.Values(t.errors), func(err *ReconciliationError, _ int) []controller.ResourceEvent {
+		return err.Events
+	})
+	return lo.UniqBy(events, resourceEventKey)
+}
+
+// resourceEventKey identifies a resource event by its kind and type, and the versions of the objects it refers to
+func resourceEventKey(event controller.ResourceEvent) string {
+	return fmt.Sprintf("%s/%d/%s/%s",
+		event.Kind.String(),
+		event.EventType,
+		objectVersionKey(event.OldObject),
+		objectVersionKey(event.NewObject),
+	)
+}
+
+// objectVersionKey identifies a version of an object, or returns an empty string if there is no object
+func objectVersionKey(obj controller.Object) string {
+	if obj == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%s/%s", obj.GetUID(), obj.GetNamespace(), obj.GetName(), obj.GetResourceVersion())
 }
 
 // GetErrorCount returns the number of tracked errors
@@ -342,6 +379,13 @@ func (h *ReconciliationErrorHandler) Reconcile(ctx context.Context, events []con
 	errors := registry.GetErrors()
 	logger.V(1).Info("processing non-blocking errors", "count", len(errors))
 
+	// Keep the events of this reconciliation with the errors it recorded, so that retries can replay them.
+	// Errors that are already tracked keep the events of the reconciliation that first recorded them.
+	reconciliationEvents := slices.Clone(events)
+	for _, recErr := range errors {
+		recErr.Events = reconciliationEvents
+	}
+
 	// Merge errors into persistent tracker
 	h.tracker.UpdateFromRegistry(registry)
 
@@ -355,8 +399,10 @@ func (h *ReconciliationErrorHandler) Reconcile(ctx context.Context, events []con
 		)
 
 		// Schedule the retry via callback (runs in the workflow's goroutine)
+		// The retry replaces any pending one, so it replays the events of all tracked errors and not only the
+		// events of this reconciliation, which may not run the reconcilers of errors recorded in earlier ones.
 		if h.scheduleRetry != nil {
-			h.scheduleRetry(requeueAfter, events)
+			h.scheduleRetry(requeueAfter, h.tracker.RetryEvents())
 		}
 	} else {
 		logger.Info("all non-blocking errors have exceeded max retry attempts",

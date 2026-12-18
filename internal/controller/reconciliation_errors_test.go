@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/kuadrant/policy-machinery/controller"
 	"github.com/kuadrant/policy-machinery/machinery"
+	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -388,6 +390,150 @@ func TestReconciliationErrorHandler_UnrelatedEventDoesNotResolveError(t *testing
 	if tracker.GetErrorCount() != 0 {
 		t.Errorf("Expected error to be resolved once its reconciler succeeded, got %d errors", tracker.GetErrorCount())
 	}
+}
+
+func TestReconciliationErrorHandler_RetriesRunSourcesOfAllTrackedErrors(t *testing.T) {
+	logger := logr.Discard()
+	tracker := NewPersistentErrorTracker(logger)
+
+	// Keep only the latest scheduled retry, since scheduling a retry replaces the pending one
+	type retry struct {
+		delay  time.Duration
+		events []controller.ResourceEvent
+	}
+	var pending *retry
+	handler := NewReconciliationErrorHandler(tracker, func(delay time.Duration, events []controller.ResourceEvent) {
+		pending = &retry{delay: delay, events: events}
+	})
+
+	ctx := controller.LoggerIntoContext(context.Background(), logger)
+
+	// Two reconcilers subscribed to different kinds, whose operations always fail
+	runs := make(map[string]int)
+	failingSubscription := func(source string, kind schema.GroupKind) controller.Subscription {
+		return controller.Subscription{
+			ReconcileFunc: errorTrackingReconcileFunc(source, func(_ context.Context, _ []controller.ResourceEvent, _ *machinery.Topology, _ error, state *sync.Map) error {
+				runs[source]++
+				GetOrCreateErrorRegistry(state).Record(source, OperationCreate, k8stypes.NamespacedName{Namespace: "ns", Name: source}, kind, errors.New("forbidden"))
+				return nil
+			}),
+			Events: []controller.ResourceEventMatcher{{Kind: &kind}},
+		}
+	}
+	kindA := schema.GroupKind{Group: "test.io", Kind: "KindA"}
+	kindB := schema.GroupKind{Group: "test.io", Kind: "KindB"}
+	subscriptions := []controller.Subscription{
+		failingSubscription("ReconcilerA", kindA),
+		failingSubscription("ReconcilerB", kindB),
+	}
+
+	reconcile := func(events []controller.ResourceEvent) {
+		state := &sync.Map{}
+		for _, subscription := range subscriptions {
+			if err := subscription.Reconcile(ctx, events, nil, nil, state); err != nil {
+				t.Fatalf("Expected no error from subscription, got %v", err)
+			}
+		}
+		if err := handler.Reconcile(ctx, events, nil, nil, state); err != nil {
+			t.Fatalf("Expected no error from handler, got %v", err)
+		}
+	}
+
+	// ReconcilerA fails, then ReconcilerB fails in a reconciliation triggered by an event ReconcilerA does not subscribe to
+	reconcile([]controller.ResourceEvent{{Kind: kindA, EventType: controller.UpdateEvent, NewObject: &unstructured.Unstructured{}}})
+	reconcile([]controller.ResourceEvent{{Kind: kindB, EventType: controller.UpdateEvent, NewObject: &unstructured.Unstructured{}}})
+
+	// Fire the pending retries like the retry timer does, until there is nothing left to retry
+	const maxRetries = 20
+	var delays []time.Duration
+	for pending != nil && tracker.ShouldRequeue() > 0 {
+		if len(delays) == maxRetries {
+			t.Fatalf("Expected retries to stop after max retry attempts, still retrying after %d retries with delays %v", maxRetries, delays)
+		}
+		next := pending
+		pending = nil
+		delays = append(delays, next.delay)
+		reconcile(next.events)
+	}
+
+	// Every retry runs both reconcilers, so both errors back off together and are dropped after max retry attempts
+	expectedDelays := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second}
+	if !slices.Equal(delays, expectedDelays) {
+		t.Errorf("Expected retry delays %v, got %v", expectedDelays, delays)
+	}
+	for _, source := range []string{"ReconcilerA", "ReconcilerB"} {
+		if runs[source] != maxRetryAttempts+1 {
+			t.Errorf("Expected %s to run %d times, got %d", source, maxRetryAttempts+1, runs[source])
+		}
+	}
+	if tracker.GetErrorCount() != 0 {
+		t.Errorf("Expected errors to be dropped after max retry attempts, got %d errors", tracker.GetErrorCount())
+	}
+}
+
+func TestReconciliationErrorHandler_RetryReplaysEventsOfTrackedErrors(t *testing.T) {
+	logger := logr.Discard()
+	tracker := NewPersistentErrorTracker(logger)
+
+	var scheduledEvents []controller.ResourceEvent
+	handler := NewReconciliationErrorHandler(tracker, func(_ time.Duration, events []controller.ResourceEvent) {
+		scheduledEvents = events
+	})
+
+	ctx := controller.LoggerIntoContext(context.Background(), logger)
+	kind := schema.GroupKind{Group: "test.io", Kind: "TestKind"}
+
+	newEvent := func(name string) controller.ResourceEvent {
+		obj := &unstructured.Unstructured{}
+		obj.SetNamespace("ns")
+		obj.SetName(name)
+		return controller.ResourceEvent{Kind: kind, EventType: controller.UpdateEvent, NewObject: obj}
+	}
+	eventA1, eventA2, eventB := newEvent("a1"), newEvent("a2"), newEvent("b")
+
+	// reconcile runs a reconciliation of the given events, in which each source of the failures map ran and
+	// failed to create the resources it maps to
+	reconcile := func(events []controller.ResourceEvent, failures map[string][]string) {
+		state := &sync.Map{}
+		registry := GetOrCreateErrorRegistry(state)
+		for source, names := range failures {
+			for _, name := range names {
+				registry.Record(source, OperationCreate, k8stypes.NamespacedName{Namespace: "ns", Name: name}, kind, errors.New("forbidden"))
+			}
+			registry.MarkReconciled(source)
+		}
+		scheduledEvents = nil
+		if err := handler.Reconcile(ctx, events, nil, nil, state); err != nil {
+			t.Fatalf("Expected no error from handler, got %v", err)
+		}
+	}
+
+	assertScheduledEvents := func(expected ...controller.ResourceEvent) {
+		t.Helper()
+		keys := lo.Map(scheduledEvents, func(event controller.ResourceEvent, _ int) string { return resourceEventKey(event) })
+		expectedKeys := lo.Map(expected, func(event controller.ResourceEvent, _ int) string { return resourceEventKey(event) })
+		slices.Sort(keys)
+		slices.Sort(expectedKeys)
+		if !slices.Equal(keys, expectedKeys) {
+			t.Errorf("Expected retry to replay events %v, got %v", expectedKeys, keys)
+		}
+	}
+
+	// ReconcilerA fails for two resources, the retry replays the events once
+	reconcile([]controller.ResourceEvent{eventA1, eventA2}, map[string][]string{"ReconcilerA": {"a1", "a2"}})
+	assertScheduledEvents(eventA1, eventA2)
+
+	// ReconcilerB fails in another reconciliation, the retry also replays the events that ran ReconcilerA
+	reconcile([]controller.ResourceEvent{eventB}, map[string][]string{"ReconcilerB": {"b"}})
+	assertScheduledEvents(eventA1, eventA2, eventB)
+
+	// Both still fail when the retry runs them, the events to replay stay the same
+	reconcile(scheduledEvents, map[string][]string{"ReconcilerA": {"a1", "a2"}, "ReconcilerB": {"b"}})
+	assertScheduledEvents(eventA1, eventA2, eventB)
+
+	// ReconcilerA succeeds, the retry no longer replays its events
+	reconcile(scheduledEvents, map[string][]string{"ReconcilerA": nil, "ReconcilerB": {"b"}})
+	assertScheduledEvents(eventB)
 }
 
 func TestGetOrCreateErrorRegistry(t *testing.T) {

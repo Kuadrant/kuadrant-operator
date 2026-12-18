@@ -4,6 +4,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -92,9 +93,11 @@ func (c *OLMCleaner) olmManagedStaleRoleCRDs(ctx context.Context) (map[string]bo
 // migrations deleted in this run. The ClusterRoles of a CRD that OLM still
 // managed are kept unless its package was retired: a live OLM install, for
 // example in another namespace or one whose migration failed, keeps them. It
-// returns the names of the deleted ClusterRoles.
+// returns the names of the deleted ClusterRoles. A failure on one ClusterRole
+// or CRD does not stop the others from being removed; the errors are joined.
 func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context, olmManaged, retired map[string]bool) ([]string, error) {
 	var deleted []string
+	var errs []error
 	for _, entry := range staleOLMCRDVersions {
 		if olmManaged[entry.crd] && !retired[entry.pkg] {
 			c.logger.V(1).Info("CRD still managed by a live OLM install, keeping its ClusterRoles", "crd", entry.crd)
@@ -107,20 +110,22 @@ func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context, olmManaged,
 				// garbage-collected with it.
 				continue
 			}
-			return deleted, fmt.Errorf("getting CRD %s: %w", entry.crd, err)
+			errs = append(errs, fmt.Errorf("getting CRD %s: %w", entry.crd, err))
+			continue
 		}
 
 		for _, name := range staleOLMClusterRoleNames(entry.crd, entry.versions) {
 			removed, err := c.deleteOLMGeneratedClusterRole(ctx, name, crd)
 			if err != nil {
-				return deleted, err
+				errs = append(errs, err)
+				continue
 			}
 			if removed {
 				deleted = append(deleted, name)
 			}
 		}
 	}
-	return deleted, nil
+	return deleted, errors.Join(errs...)
 }
 
 // deleteOLMGeneratedClusterRole deletes the ClusterRole name if OLM generated

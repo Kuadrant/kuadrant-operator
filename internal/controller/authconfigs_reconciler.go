@@ -294,7 +294,7 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 		return authConfig
 	}
 
-	rules := newAuthRuleFilter(namespace)
+	rules := newAuthRuleFilter(namespace, effectivePolicy.Path)
 
 	// authentication
 	if authentication := authScheme.Authentication; authentication != nil {
@@ -361,7 +361,7 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 	if len(rules.rejected) > 0 {
 		logger := controller.LoggerFromContext(ctx).WithName("AuthConfigsReconciler")
 		for _, rule := range rules.rejected {
-			logger.Info("auth rule references a Secret and its AuthPolicy is outside the Kuadrant namespace; denying all requests to the route rule",
+			logger.Info("auth rule references a Secret and its AuthPolicy is outside the Kuadrant and Gateway namespaces; denying all requests to the route rule",
 				"authConfig", name, "section", rule.section, "rule", rule.name, "policy", rule.source, "allowedNamespacesEnvVar", EnvAuthPolicySecretRefNamespaces)
 		}
 		if authConfig.Spec.Authorization == nil {

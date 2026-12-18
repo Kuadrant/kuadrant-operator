@@ -2,11 +2,14 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
+	"github.com/kuadrant/policy-machinery/machinery"
+	gatewayapiv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
 	"github.com/kuadrant/kuadrant-operator/internal/policymachinery"
 )
@@ -17,11 +20,16 @@ import (
 // namespace and send it to an endpoint of its choosing, for example as the
 // sharedSecretRef of an HTTP metadata source.
 //
-// Rules from AuthPolicies outside the Kuadrant namespace that reference Secrets
-// by name are therefore not copied to the AuthConfig. Instead, the AuthConfig
-// denies every request, so that the route fails closed rather than running with
-// part of its auth rules missing. Administrators can allow such rules for
-// selected namespaces with EnvAuthPolicySecretRefNamespaces.
+// Rules that reference Secrets by name are therefore only copied to the
+// AuthConfig if their AuthPolicy is in the Kuadrant namespace or in the
+// namespace of a Gateway in the path of the AuthConfig. Creating Gateways is
+// a platform-level permission; with namespace-level permissions alone, only
+// routes can be created.
+//
+// Other rules that reference Secrets are not copied to the AuthConfig. Instead,
+// the AuthConfig denies every request, so that the route fails closed rather
+// than running with part of its auth rules missing. Administrators can allow
+// such rules for selected namespaces with EnvAuthPolicySecretRefNamespaces.
 //
 // Label selectors (API keys, client certificate CAs) are not affected: they let
 // a route accept credentials, but do not disclose the Secrets they match.
@@ -29,7 +37,7 @@ import (
 const (
 	// EnvAuthPolicySecretRefNamespaces is a comma-separated list of namespaces whose
 	// AuthPolicies may reference Secrets by name, in addition to the Kuadrant
-	// namespace. "*" allows every namespace.
+	// namespace and the namespaces of Gateways. "*" allows every namespace.
 	EnvAuthPolicySecretRefNamespaces = "AUTHPOLICY_SECRET_REF_NAMESPACES" //nolint:gosec // name of an environment variable, not a credential
 
 	// rejectedAuthRulesAuthorizationName is the authorization rule added to an
@@ -49,9 +57,12 @@ var secretReferenceKeys = map[string]struct{}{
 // authRuleFilter decides which rules of an effective AuthPolicy are copied to
 // the AuthConfig, and records the rules it rejects.
 type authRuleFilter struct {
-	trust     authRuleTrust
-	namespace string
-	rejected  []rejectedAuthRule
+	trust authRuleTrust
+	// trusted are the namespaces whose AuthPolicies may reference Secrets in
+	// this AuthConfig: the AuthConfig namespace and the namespaces of the
+	// Gateways in its path.
+	trusted  map[string]struct{}
+	rejected []rejectedAuthRule
 }
 
 type rejectedAuthRule struct {
@@ -60,16 +71,43 @@ type rejectedAuthRule struct {
 	source  string
 }
 
-func newAuthRuleFilter(authConfigNamespace string) *authRuleFilter {
-	return &authRuleFilter{trust: authRuleTrustFromEnv(), namespace: authConfigNamespace}
+func (r rejectedAuthRule) String() string {
+	return r.section + "." + r.name
+}
+
+func newAuthRuleFilter(authConfigNamespace string, path []machinery.Targetable) *authRuleFilter {
+	trusted := map[string]struct{}{authConfigNamespace: {}}
+	for _, targetable := range path {
+		if gateway, ok := targetable.(*machinery.Gateway); ok {
+			trusted[gateway.GetNamespace()] = struct{}{}
+		}
+	}
+	return &authRuleFilter{trust: authRuleTrustFromEnv(), trusted: trusted}
 }
 
 func (f *authRuleFilter) keep(section, name, source string, spec any) bool {
-	if f.trust.allows(source, f.namespace, spec) {
+	if f.allows(source, spec) {
 		return true
 	}
 	f.rejected = append(f.rejected, rejectedAuthRule{section: section, name: name, source: source})
 	return false
+}
+
+// allows reports whether a rule from the policy identified by source may be
+// copied to the AuthConfig.
+func (f *authRuleFilter) allows(source string, spec any) bool {
+	if f.trust.allowAll {
+		return true
+	}
+	if policy, err := policymachinery.NamespacedNameFromLocator(source); err == nil && policy.Namespace != "" {
+		if _, ok := f.trusted[policy.Namespace]; ok {
+			return true
+		}
+		if _, ok := f.trust.namespaces[policy.Namespace]; ok {
+			return true
+		}
+	}
+	return !referencesSecret(spec)
 }
 
 // filterAuthRules returns the specs of the rules the filter keeps, or nil if it
@@ -86,6 +124,36 @@ func filterAuthRules[R, T any](f *authRuleFilter, section string, rules map[stri
 		return nil
 	}
 	return specs
+}
+
+// rejectedAuthRules returns the rules of an effective AuthPolicy that are not
+// copied to its AuthConfig in authConfigNamespace, as rule keys (for example
+// "metadata#leak") mapped to the locator of the policy that defines them.
+func rejectedAuthRules(effectivePolicy EffectiveAuthPolicy, authConfigNamespace string) map[string]string {
+	filter := newAuthRuleFilter(authConfigNamespace, effectivePolicy.Path)
+	rejected := map[string]string{}
+	for key, rule := range effectivePolicy.Spec.Rules() {
+		if !filter.allows(rule.GetSource(), rule.GetSpec()) {
+			rejected[key] = rule.GetSource()
+		}
+	}
+	return rejected
+}
+
+// errSecretReferencesNotAllowed is the Enforced condition error of an
+// AuthPolicy whose rules were rejected by an authRuleFilter.
+type errSecretReferencesNotAllowed struct {
+	rules []string
+}
+
+func (e errSecretReferencesNotAllowed) Error() string {
+	return fmt.Sprintf("rules %s reference Secrets, which is only allowed for AuthPolicies in the Kuadrant namespace, "+
+		"in the namespace of the Gateway, or in a namespace listed in %s; all requests to the affected routes are denied",
+		strings.Join(e.rules, ", "), EnvAuthPolicySecretRefNamespaces)
+}
+
+func (e errSecretReferencesNotAllowed) Reason() gatewayapiv1alpha2.PolicyConditionReason {
+	return "SecretReferenceNotAllowed"
 }
 
 type authRuleTrust struct {
@@ -109,23 +177,6 @@ func newAuthRuleTrust(allowed string) authRuleTrust {
 		}
 	}
 	return t
-}
-
-// allows reports whether a rule from the policy identified by source may be
-// copied to an AuthConfig in authConfigNamespace.
-func (t authRuleTrust) allows(source, authConfigNamespace string, spec any) bool {
-	if t.allowAll {
-		return true
-	}
-	if policy, err := policymachinery.NamespacedNameFromLocator(source); err == nil {
-		if policy.Namespace == authConfigNamespace {
-			return true
-		}
-		if _, ok := t.namespaces[policy.Namespace]; ok {
-			return true
-		}
-	}
-	return !referencesSecret(spec)
 }
 
 // referencesSecret reports whether an AuthConfig rule references a Secret by

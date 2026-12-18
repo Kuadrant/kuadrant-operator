@@ -213,6 +213,13 @@ func (r *AuthPolicyStatusUpdater) enforcedCondition(policy *kuadrantv1.AuthPolic
 		celIssuesByPathID, celIssuesFound = celIssuesCollection.GetByPolicyKind(policyKind)
 	}
 
+	// rules of the policy that reference Secrets without being allowed to (see authRuleFilter)
+	authConfigsNamespace := ""
+	if authorino := GetAuthorinoFromTopology(topology, state); authorino != nil {
+		authConfigsNamespace = authorino.GetNamespace()
+	}
+	rejectedRules := map[string]struct{}{}
+
 	for pathID, effectivePolicy := range effectivePolicies.(EffectiveAuthPolicies) {
 		if len(kuadrantv1.PoliciesInPath(effectivePolicy.Path, func(p machinery.Policy) bool { return p.GetLocator() == policy.GetLocator() })) == 0 {
 			continue
@@ -255,6 +262,14 @@ func (r *AuthPolicyStatusUpdater) enforcedCondition(policy *kuadrantv1.AuthPolic
 		}
 		if parsed.RouteType == kuadrantpolicymachinery.RouteTypeGRPC && !kuadrantgatewayapi.IsGRPCRouteReady(parsed.GRPCRoute.GRPCRoute, parsed.Gateway.Gateway, parsed.Listener.Listener, parsed.GatewayClass.Spec.ControllerName) {
 			continue
+		}
+
+		if authConfigsNamespace != "" {
+			for ruleKey, source := range rejectedAuthRules(effectivePolicy, authConfigsNamespace) {
+				if source == policy.GetLocator() {
+					rejectedRules[strings.Replace(ruleKey, "#", ".", 1)] = struct{}{}
+				}
+			}
 		}
 
 		effectivePolicyRules := effectivePolicy.Spec.Rules()
@@ -370,6 +385,12 @@ func (r *AuthPolicyStatusUpdater) enforcedCondition(policy *kuadrantv1.AuthPolic
 
 	if len(celValidationErrors) > 0 {
 		return kuadrant.EnforcedCondition(policy, kuadrant.NewErrCelValidation(celValidationErrors), false)
+	}
+
+	if len(rejectedRules) > 0 {
+		rules := lo.Keys(rejectedRules)
+		slices.Sort(rules)
+		return kuadrant.EnforcedCondition(policy, errSecretReferencesNotAllowed{rules: rules}, false)
 	}
 
 	if len(componentsToSync) > 0 {

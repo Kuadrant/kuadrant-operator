@@ -4,11 +4,14 @@ package controllers
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
+	"github.com/kuadrant/policy-machinery/machinery"
 	k8score "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 )
@@ -17,6 +20,7 @@ const (
 	testKuadrantNamespace = "kuadrant-system"
 	testTenantSource      = "kuadrant.io/AuthPolicy:tenant-a/exfil"
 	testPlatformSource    = "kuadrant.io/AuthPolicy:kuadrant-system/platform"
+	testGatewaySource     = "kuadrant.io/AuthPolicy:gateway-system/platform"
 )
 
 func httpMetadataWithSharedSecret() authorinov1beta3.MetadataSpec {
@@ -129,13 +133,20 @@ func TestReferencesSecret(t *testing.T) {
 	}
 }
 
-func TestAuthRuleTrustAllows(t *testing.T) {
+func testGatewayPath(namespace string) []machinery.Targetable {
+	return []machinery.Targetable{
+		&machinery.Gateway{Gateway: &gatewayapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: namespace}}},
+	}
+}
+
+func TestAuthRuleFilterAllows(t *testing.T) {
 	secretRef := httpMetadataWithSharedSecret()
 	noSecretRef := httpMetadataWithoutSecret()
 
 	testCases := []struct {
 		name    string
 		allowed string
+		path    []machinery.Targetable
 		source  string
 		spec    any
 		want    bool
@@ -143,20 +154,51 @@ func TestAuthRuleTrustAllows(t *testing.T) {
 		{name: "policy in the Kuadrant namespace", source: testPlatformSource, spec: secretRef, want: true},
 		{name: "tenant policy referencing a Secret", source: testTenantSource, spec: secretRef, want: false},
 		{name: "tenant policy without Secret references", source: testTenantSource, spec: noSecretRef, want: true},
+		{name: "policy in the Gateway namespace", path: testGatewayPath("gateway-system"), source: testGatewaySource, spec: secretRef, want: true},
+		{name: "tenant policy on a route of a Gateway", path: testGatewayPath("gateway-system"), source: testTenantSource, spec: secretRef, want: false},
 		{name: "tenant namespace allowed", allowed: "tenant-b, tenant-a", source: testTenantSource, spec: secretRef, want: true},
 		{name: "other tenant namespace allowed", allowed: "tenant-b", source: testTenantSource, spec: secretRef, want: false},
 		{name: "all namespaces allowed", allowed: "*", source: testTenantSource, spec: secretRef, want: true},
 		{name: "unparsable source", source: "not-a-locator", spec: secretRef, want: false},
 		{name: "empty source", source: "", spec: secretRef, want: false},
-		{name: "cluster-scoped source", source: "kuadrant.io/AuthPolicy:platform", spec: secretRef, want: false},
+		{name: "source without namespace", source: "kuadrant.io/AuthPolicy:platform", spec: secretRef, want: false},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			trust := newAuthRuleTrust(tc.allowed)
-			if got := trust.allows(tc.source, testKuadrantNamespace, tc.spec); got != tc.want {
+			filter := newAuthRuleFilter(testKuadrantNamespace, tc.path)
+			filter.trust = newAuthRuleTrust(tc.allowed)
+			if got := filter.allows(tc.source, tc.spec); got != tc.want {
 				t.Errorf("allows() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRejectedAuthRules(t *testing.T) {
+	effectivePolicy := effectivePolicyWithMetadata(map[string]kuadrantv1.MergeableMetadataSpec{
+		"leak":     {MetadataSpec: httpMetadataWithSharedSecret(), Source: testTenantSource},
+		"userinfo": {MetadataSpec: httpMetadataWithoutSecret(), Source: testTenantSource},
+		"platform": {MetadataSpec: httpMetadataWithSharedSecret(), Source: testGatewaySource},
+	})
+	effectivePolicy.Path = testGatewayPath("gateway-system")
+
+	got := rejectedAuthRules(effectivePolicy, testKuadrantNamespace)
+
+	want := map[string]string{"metadata#leak": testTenantSource}
+	if len(got) != len(want) || got["metadata#leak"] != testTenantSource {
+		t.Errorf("rejectedAuthRules() = %v, want %v", got, want)
+	}
+}
+
+func TestErrSecretReferencesNotAllowed(t *testing.T) {
+	err := errSecretReferencesNotAllowed{rules: []string{"metadata.leak"}}
+	if err.Reason() != "SecretReferenceNotAllowed" {
+		t.Errorf("unexpected reason %q", err.Reason())
+	}
+	for _, s := range []string{"metadata.leak", EnvAuthPolicySecretRefNamespaces} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("message %q does not mention %q", err.Error(), s)
+		}
 	}
 }
 

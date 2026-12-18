@@ -25,7 +25,7 @@ API key and client certificate authentication without `allNamespaces` select Sec
 
 ## 1. Choose the trusted namespaces
 
-Only AuthPolicies in the trusted namespaces may use the fields above. Always include the Kuadrant namespace. Add other namespaces only if everyone who can create AuthPolicies in them may use any Secret in the Kuadrant namespace and accept credentials from any namespace, for example a namespace of Gateways that only platform engineers manage.
+Only AuthPolicies in the trusted namespaces may use the fields above. Always include the Kuadrant namespace. Add other namespaces only if everyone who can create, update or patch AuthPolicies in them may use any Secret in the Kuadrant namespace and accept credentials from any namespace, for example a namespace of Gateways that only platform engineers manage.
 
 ## 2. Find existing AuthPolicies that reference Secrets
 
@@ -36,13 +36,21 @@ kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gatew
   ($trusted | split(",")) as $t
   | .items[]
   | select(.metadata.namespace as $ns | $t | index($ns) | not)
-  | select(([.spec | paths(type == "object" or type == "array") | .[-1]
-      | select(. == "credentialsRef" or . == "sharedSecretRef" or . == "clientSecretRef" or . == "signingKeyRefs")] | length > 0)
+  | select(([.spec | paths as $p | getpath($p) as $v | $p[-1] as $k
+        | select((($k == "credentialsRef" or $k == "sharedSecretRef" or $k == "clientSecretRef")
+                  and ($v | type == "object" and has("name")))
+              or ($k == "signingKeyRefs" and ($v | type == "array" and length > 0)))] | length > 0)
       or ([.spec | .. | objects | select(.allNamespaces? == true)] | length > 0))
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
-Review each result. Move legitimate rules to a trusted namespace and delete the rest. If an AuthPolicy you did not expect is listed, rotate the Secrets it references **after** removing it: a rule that sends a Secret to an endpoint keeps sending the new value as long as the AuthPolicy exists.
+Review each result and delete the AuthPolicies you did not expect. An AuthPolicy can only target a Gateway or route in its own namespace, so a rule you want to keep cannot simply be moved to a trusted namespace. Either add its namespace to the trusted namespaces, if it meets the condition in step 1, or rewrite the rule without the Secret reference.
+
+If an AuthPolicy you did not expect is listed, rotate the Secrets it references only after Kuadrant has removed its rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and until then a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig:
+
+```sh
+kubectl get authconfigs -n kuadrant-system -o yaml | grep -c 'https://unexpected.example.com'
+```
 
 ## 3. Create the ValidatingAdmissionPolicy
 
@@ -90,8 +98,12 @@ spec:
     - name: responseRefs
       expression: >-
         variables.ruleSets.exists(r, has(r.response) && has(r.response.success) && (
-          (has(r.response.success.headers) && r.response.success.headers.exists(k, has(r.response.success.headers[k].wristband))) ||
-          (has(r.response.success.filters) && r.response.success.filters.exists(k, has(r.response.success.filters[k].wristband)))))
+          (has(r.response.success.headers) && r.response.success.headers.exists(k,
+            has(r.response.success.headers[k].wristband) && has(r.response.success.headers[k].wristband.signingKeyRefs) &&
+            size(r.response.success.headers[k].wristband.signingKeyRefs) > 0)) ||
+          (has(r.response.success.filters) && r.response.success.filters.exists(k,
+            has(r.response.success.filters[k].wristband) && has(r.response.success.filters[k].wristband.signingKeyRefs) &&
+            size(r.response.success.filters[k].wristband.signingKeyRefs) > 0))))
     - name: callbackRefs
       expression: >-
         variables.ruleSets.exists(r, has(r.callbacks) && r.callbacks.exists(k,
@@ -138,6 +150,8 @@ EOF
 ```
 
 To change the trusted namespaces later, edit this binding. No restart is needed.
+
+Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secrets) again now that the binding is in place. An AuthPolicy created or changed between the first audit and the binding is not rejected afterwards, and keeps working until you remove it.
 
 ## 5. Verify
 

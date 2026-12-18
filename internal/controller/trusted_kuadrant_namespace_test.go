@@ -240,6 +240,93 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 	}
 }
 
+// Unusual configured or recorded values must neither stop the operator from
+// starting nor fall back to trusting the oldest Kuadrant CR, which may be a
+// tenant's.
+func TestResolveTrustedKuadrantNamespaceUnusualValues(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("surrounding whitespace in the environment variable is trimmed", func(t *testing.T) {
+		resetPin(t)
+		t.Setenv(EnvKuadrantNamespace, " kuadrant-system\n")
+		client := newTestDynamicClient(t)
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+			t.Errorf("pinned %q (%v), want %q", ns, pinned, "kuadrant-system")
+		}
+	})
+
+	t.Run("a blank environment variable is treated as unset", func(t *testing.T) {
+		resetPin(t)
+		t.Setenv(EnvKuadrantNamespace, "   ")
+		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system"))
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+			t.Errorf("pinned %q (%v), want the recorded %q", ns, pinned, "kuadrant-system")
+		}
+	})
+
+	t.Run("surrounding whitespace in the recorded namespace is trimmed", func(t *testing.T) {
+		resetPin(t)
+		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap(" kuadrant-system\n"), newTestKuadrant("tenant", 1), newTestKuadrant("kuadrant-system", 2))
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+			t.Errorf("pinned %q (%v), want %q", ns, pinned, "kuadrant-system")
+		}
+	})
+
+	// A namespace with no Kuadrant CR (deleted, mistyped or not a valid name)
+	// stays pinned: the operator starts and honours no Kuadrant CR at all,
+	// rather than trusting the oldest one.
+	for name, ns := range map[string]string{
+		"a namespace without a Kuadrant CR": "gone",
+		"an invalid namespace name":         "Not_A_Namespace",
+	} {
+		for source, configure := range map[string]func(t *testing.T) *dynamicfake.FakeDynamicClient{
+			"recorded": func(t *testing.T) *dynamicfake.FakeDynamicClient {
+				return newTestDynamicClient(t, newTestTrustedNamespaceConfigMap(ns), newTestKuadrant("tenant", 1))
+			},
+			"configured": func(t *testing.T) *dynamicfake.FakeDynamicClient {
+				t.Setenv(EnvKuadrantNamespace, ns)
+				return newTestDynamicClient(t, newTestKuadrant("tenant", 1))
+			},
+		} {
+			t.Run(source+" "+name+": no Kuadrant CR is honoured", func(t *testing.T) {
+				resetPin(t)
+				client := configure(t)
+
+				if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+					t.Fatalf("operator would not start: %v", err)
+				}
+				if got, pinned := trustedKuadrantNamespace(); !pinned || got != ns {
+					t.Errorf("pinned %q (%v), want %q", got, pinned, ns)
+				}
+
+				topology := newTestKuadrantTopology(t, newTestKuadrant("tenant", 1))
+				pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+				if err := pinner.Reconcile(ctx, nil, topology, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := trustedKuadrantNamespace(); got != ns {
+					t.Errorf("pinner re-pinned to %q", got)
+				}
+				if got := GetKuadrantFromTopology(topology, nil); got != nil {
+					t.Errorf("selected %s/%s, want no Kuadrant CR", got.GetNamespace(), got.GetName())
+				}
+			})
+		}
+	}
+}
+
 func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 	ctx := context.Background()
 

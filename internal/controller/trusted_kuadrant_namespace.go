@@ -62,6 +62,12 @@ var pinnedKuadrantNamespace atomic.Pointer[string]
 // write is retried on the next reconciliation.
 var pinnedKuadrantNamespacePersisted atomic.Bool
 
+// trustAnyKuadrantNamespace restores the previous selection of the oldest
+// Kuadrant CR from any namespace, without pinning. Only the integration test
+// environment sets it, because its suites create a Kuadrant CR in a fresh
+// namespace for every test.
+var trustAnyKuadrantNamespace atomic.Bool
+
 // pinMutex serialises pinning, so concurrent reconciliations pin a single namespace.
 var pinMutex sync.Mutex
 
@@ -81,6 +87,9 @@ func setTrustedKuadrantNamespace(namespace string, persisted bool) {
 
 // isTrustedKuadrant reports whether a Kuadrant CR in namespace may be honoured.
 func isTrustedKuadrant(namespace string) bool {
+	if trustAnyKuadrantNamespace.Load() {
+		return true
+	}
 	trusted, pinned := trustedKuadrantNamespace()
 	return !pinned || namespace == trusted
 }
@@ -146,7 +155,7 @@ func newTrustedKuadrantNamespacePinner(client dynamic.Interface, operatorNamespa
 }
 
 func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []controller.ResourceEvent, topology *machinery.Topology, _ error, _ *sync.Map) error {
-	if pinnedKuadrantNamespacePersisted.Load() {
+	if trustAnyKuadrantNamespace.Load() || pinnedKuadrantNamespacePersisted.Load() {
 		return nil
 	}
 

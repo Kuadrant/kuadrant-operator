@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -20,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
 )
@@ -221,18 +221,49 @@ func pinTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, 
 		return "", fmt.Errorf("failed to create ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
 	}
 
-	// Another replica, or an administrator, recorded a namespace first: that one wins.
-	recorded, found, err := readTrustedKuadrantNamespace(ctx, client, operatorNamespace)
+	// Another replica, or an administrator, recorded a namespace first: that one
+	// wins. If the ConfigMap holds no namespace (the entry is missing or empty),
+	// record this one in it.
+	recorded, err := fillTrustedKuadrantNamespace(ctx, client, operatorNamespace, namespace)
 	if err != nil {
 		return "", err
-	}
-	if !found {
-		return "", fmt.Errorf("ConfigMap %s/%s exists but has no %q entry", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, trustedKuadrantNamespaceConfigMapKey)
 	}
 	setTrustedKuadrantNamespace(recorded, true)
 	return recorded, nil
 }
 
+// fillTrustedKuadrantNamespace returns the namespace recorded in the existing
+// ConfigMap, after recording namespace in it if it holds none.
+func fillTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace, namespace string) (string, error) {
+	configMaps := client.Resource(controller.ConfigMapsResource).Namespace(operatorNamespace)
+	recorded := ""
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		obj, err := configMaps.Get(ctx, TrustedKuadrantNamespaceConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "" {
+			recorded = ns
+			return nil
+		}
+		if err := unstructured.SetNestedField(obj.Object, namespace, "data", trustedKuadrantNamespaceConfigMapKey); err != nil {
+			return err
+		}
+		if _, err := configMaps.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		recorded = namespace
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to record the trusted Kuadrant namespace in ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
+	}
+	return recorded, nil
+}
+
+// readTrustedKuadrantNamespace returns the namespace recorded in the ConfigMap.
+// found is false if the ConfigMap does not exist or holds no namespace (the
+// entry is missing or empty), in which case a namespace is recorded again.
 func readTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace string) (string, bool, error) {
 	obj, err := client.Resource(controller.ConfigMapsResource).Namespace(operatorNamespace).Get(ctx, TrustedKuadrantNamespaceConfigMapName, metav1.GetOptions{})
 	if err != nil {
@@ -241,13 +272,11 @@ func readTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface,
 		}
 		return "", false, fmt.Errorf("failed to read ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
 	}
-	ns, found, err := unstructured.NestedString(obj.Object, "data", trustedKuadrantNamespaceConfigMapKey)
-	if err != nil {
-		return "", false, err
-	}
-	ns = strings.TrimSpace(ns)
-	if !found || ns == "" {
-		return "", false, errors.New("the trusted Kuadrant namespace ConfigMap has an empty " + trustedKuadrantNamespaceConfigMapKey + " entry")
-	}
-	return ns, true, nil
+	ns := trustedKuadrantNamespaceFromConfigMap(obj)
+	return ns, ns != "", nil
+}
+
+func trustedKuadrantNamespaceFromConfigMap(obj *unstructured.Unstructured) string {
+	ns, _, _ := unstructured.NestedString(obj.Object, "data", trustedKuadrantNamespaceConfigMapKey)
+	return strings.TrimSpace(ns)
 }

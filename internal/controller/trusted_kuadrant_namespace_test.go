@@ -197,14 +197,47 @@ func TestResolveTrustedKuadrantNamespace(t *testing.T) {
 		}
 	})
 
-	t.Run("an empty recorded namespace is an error", func(t *testing.T) {
-		resetPin(t)
-		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap(" "))
+	// The ConfigMap may be written without a namespace, for example by hand.
+	// That must not stop the operator from starting: it is treated as if
+	// nothing were recorded, and a namespace is recorded in it again.
+	emptyConfigMaps := map[string]func() *corev1.ConfigMap{
+		"empty entry": func() *corev1.ConfigMap { return newTestTrustedNamespaceConfigMap("") },
+		"blank entry": func() *corev1.ConfigMap { return newTestTrustedNamespaceConfigMap("  ") },
+		"no entry":    func() *corev1.ConfigMap { cm := newTestTrustedNamespaceConfigMap(""); cm.Data = nil; return cm },
+		"other entry only": func() *corev1.ConfigMap {
+			cm := newTestTrustedNamespaceConfigMap("")
+			cm.Data = map[string]string{"other": "x"}
+			return cm
+		},
+	}
+	for name, newConfigMap := range emptyConfigMaps {
+		t.Run("ConfigMap with "+name+": the namespace of the existing Kuadrant CR is recorded", func(t *testing.T) {
+			resetPin(t)
+			client := newTestDynamicClient(t, newConfigMap(), newTestKuadrant("tenant", 20), newTestKuadrant("kuadrant-system", 10))
 
-		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err == nil {
-			t.Error("expected an error")
-		}
-	})
+			if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+				t.Fatalf("operator would not start: %v", err)
+			}
+			if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" {
+				t.Errorf("pinned %q (%v), want %q", ns, pinned, "kuadrant-system")
+			}
+			if ns, found := recordedTrustedNamespace(t, client); !found || ns != "kuadrant-system" {
+				t.Errorf("recorded %q (%v), want %q", ns, found, "kuadrant-system")
+			}
+		})
+
+		t.Run("ConfigMap with "+name+" and no Kuadrant CR: nothing is pinned", func(t *testing.T) {
+			resetPin(t)
+			client := newTestDynamicClient(t, newConfigMap())
+
+			if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+				t.Fatalf("operator would not start: %v", err)
+			}
+			if _, pinned := trustedKuadrantNamespace(); pinned {
+				t.Error("expected no pin")
+			}
+		})
+	}
 }
 
 func TestTrustedKuadrantNamespacePinner(t *testing.T) {
@@ -256,6 +289,21 @@ func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 			t.Errorf("pinned %q, want %q", ns, "kuadrant-system")
 		}
 	})
+}
+
+func TestTrustedKuadrantNamespacePinnerFillsEmptyConfigMap(t *testing.T) {
+	resetPin(t)
+	client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap(""))
+
+	if err := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(context.Background(), nil, newTestKuadrantTopology(t, newTestKuadrant("kuadrant-system", 1)), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" || !pinnedKuadrantNamespacePersisted.Load() {
+		t.Errorf("pinned %q (%v, persisted %v), want %q persisted", ns, pinned, pinnedKuadrantNamespacePersisted.Load(), "kuadrant-system")
+	}
+	if ns, found := recordedTrustedNamespace(t, client); !found || ns != "kuadrant-system" {
+		t.Errorf("recorded %q (%v), want %q", ns, found, "kuadrant-system")
+	}
 }
 
 func TestKuadrantWatcherPredicateDropsUntrustedNamespaces(t *testing.T) {

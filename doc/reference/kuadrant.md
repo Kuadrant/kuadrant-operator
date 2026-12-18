@@ -11,7 +11,7 @@ If neither is set (including when the ConfigMap's `namespace` entry is missing o
 
 If the trusted namespace has no `Kuadrant` CR, the operator uses none: `Kuadrant` CRs in other namespaces are ignored, the gateways' Kuadrant configuration is removed, and policies are not enforced (they report `Enforced=False`). The operator logs an error naming the ignored namespaces.
 
-To move Kuadrant to another namespace, set `KUADRANT_NAMESPACE` (with OLM, in the Subscription's `spec.config.env`), or edit the ConfigMap and restart the operator.
+To move Kuadrant to another namespace, set `KUADRANT_NAMESPACE` (with OLM, in the Subscription's `spec.config.env`), or edit the ConfigMap and restart the operator. If the ConfigMap is deleted while the operator runs, the operator recreates it with the namespace in use.
 
 ## kuadrant
 

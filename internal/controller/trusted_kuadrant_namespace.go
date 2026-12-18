@@ -18,10 +18,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/util/retry"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
+	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 )
 
 // The operator honours a single Kuadrant CR. It used to pick the oldest one in
@@ -62,6 +64,10 @@ var pinnedKuadrantNamespace atomic.Pointer[string]
 // write is retried on the next reconciliation.
 var pinnedKuadrantNamespacePersisted atomic.Bool
 
+// pinnedKuadrantNamespaceFromEnv reports whether the pinned namespace comes
+// from EnvKuadrantNamespace, in which case the ConfigMap is not used.
+var pinnedKuadrantNamespaceFromEnv atomic.Bool
+
 // trustAnyKuadrantNamespace restores the previous selection of the oldest
 // Kuadrant CR from any namespace, without pinning. Only the integration test
 // environment sets it, because its suites create a Kuadrant CR in a fresh
@@ -100,6 +106,7 @@ func isTrustedKuadrant(namespace string) bool {
 func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace string, logger logr.Logger) error {
 	if ns := strings.TrimSpace(os.Getenv(EnvKuadrantNamespace)); ns != "" {
 		setTrustedKuadrantNamespace(ns, true)
+		pinnedKuadrantNamespaceFromEnv.Store(true)
 		logger.Info("honouring Kuadrant CRs only in the configured namespace", "namespace", ns, "source", EnvKuadrantNamespace)
 		return nil
 	}
@@ -162,6 +169,7 @@ func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []cont
 		return nil
 	}
 	if pinnedKuadrantNamespacePersisted.Load() {
+		p.restoreTrustedNamespaceConfigMap(ctx, topology)
 		p.reportMissingTrustedKuadrant(ctx, topology, state)
 		return nil
 	}
@@ -197,6 +205,43 @@ func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []cont
 	}
 	logger.Info("recorded the trusted Kuadrant namespace", "namespace", ns, "configmap", fmt.Sprintf("%s/%s", p.operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
 	return nil
+}
+
+// restoreTrustedNamespaceConfigMap recreates the ConfigMap from the pinned
+// namespace if it is deleted while the operator runs. Otherwise the next start
+// would record the namespace of the oldest Kuadrant CR, which may be a
+// tenant's. Changes to the ConfigMap still only take effect after a restart.
+func (p *trustedKuadrantNamespacePinner) restoreTrustedNamespaceConfigMap(ctx context.Context, topology *machinery.Topology) {
+	if pinnedKuadrantNamespaceFromEnv.Load() {
+		return
+	}
+	trusted, pinned := trustedKuadrantNamespace()
+	if !pinned || len(topology.Objects().Items(func(o machinery.Object) bool {
+		return o.GroupVersionKind().GroupKind() == ConfigMapGroupKind && o.GetNamespace() == p.operatorNamespace && o.GetName() == TrustedKuadrantNamespaceConfigMapName
+	})) > 0 {
+		return
+	}
+
+	logger := controller.LoggerFromContext(ctx).WithName("trustedKuadrantNamespacePinner")
+	configMaps := p.client.Resource(controller.ConfigMapsResource).Namespace(p.operatorNamespace)
+	obj, err := newTrustedNamespaceConfigMap(p.operatorNamespace, trusted)
+	if err == nil {
+		_, err = configMaps.Create(ctx, obj, metav1.CreateOptions{})
+	}
+	switch {
+	case err == nil:
+		logger.Info("recreated the deleted trusted Kuadrant namespace ConfigMap", "namespace", trusted, "configmap", fmt.Sprintf("%s/%s", p.operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
+	case apierrors.IsAlreadyExists(err):
+		// It exists but is not watched yet: created by an administrator or an
+		// earlier version without the topology label, or not in the cache yet.
+		// Label it so that its deletion is noticed; leave its data alone.
+		patch := fmt.Sprintf(`{"metadata":{"labels":{%q:"true"}}}`, kuadrant.TopologyLabel)
+		if _, err := configMaps.Patch(ctx, TrustedKuadrantNamespaceConfigMapName, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			logger.V(1).Info("failed to label the trusted Kuadrant namespace ConfigMap", "error", err.Error())
+		}
+	default:
+		logger.Error(err, "failed to recreate the trusted Kuadrant namespace ConfigMap; the namespace of the oldest Kuadrant CR will be recorded on the next start", "namespace", trusted)
+	}
 }
 
 // reportMissingTrustedKuadrant logs, once, that the trusted namespace has no
@@ -237,24 +282,12 @@ func (p *trustedKuadrantNamespacePinner) reportMissingTrustedKuadrant(ctx contex
 // pinTrustedKuadrantNamespace records namespace in the ConfigMap unless another
 // value is already recorded, and pins whichever value the ConfigMap holds.
 func pinTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace, namespace string) (string, error) {
-	cm := &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      TrustedKuadrantNamespaceConfigMapName,
-			Namespace: operatorNamespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "kuadrant-operator",
-				"app.kubernetes.io/part-of":    "kuadrant",
-			},
-		},
-		Data: map[string]string{trustedKuadrantNamespaceConfigMapKey: namespace},
-	}
-	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cm)
+	obj, err := newTrustedNamespaceConfigMap(operatorNamespace, namespace)
 	if err != nil {
 		return "", err
 	}
 
-	_, err = client.Resource(controller.ConfigMapsResource).Namespace(operatorNamespace).Create(ctx, &unstructured.Unstructured{Object: obj}, metav1.CreateOptions{})
+	_, err = client.Resource(controller.ConfigMapsResource).Namespace(operatorNamespace).Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
 		setTrustedKuadrantNamespace(namespace, true)
 		return namespace, nil
@@ -272,6 +305,29 @@ func pinTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, 
 	}
 	setTrustedKuadrantNamespace(recorded, true)
 	return recorded, nil
+}
+
+// newTrustedNamespaceConfigMap builds the ConfigMap recording namespace. The
+// topology label makes the operator watch it, so that it notices a deletion.
+func newTrustedNamespaceConfigMap(operatorNamespace, namespace string) (*unstructured.Unstructured, error) {
+	cm := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      TrustedKuadrantNamespaceConfigMapName,
+			Namespace: operatorNamespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/managed-by": "kuadrant-operator",
+				"app.kubernetes.io/part-of":    "kuadrant",
+				kuadrant.TopologyLabel:         "true",
+			},
+		},
+		Data: map[string]string{trustedKuadrantNamespaceConfigMapKey: namespace},
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(cm)
+	if err != nil {
+		return nil, err
+	}
+	return &unstructured.Unstructured{Object: obj}, nil
 }
 
 // fillTrustedKuadrantNamespace returns the namespace recorded in the existing

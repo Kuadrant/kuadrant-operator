@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
+	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 )
 
 const testOperatorNamespace = "openshift-operators"
@@ -79,6 +80,7 @@ func recordedTrustedNamespace(t *testing.T, client *dynamicfake.FakeDynamicClien
 func resetTrustedKuadrantNamespace() {
 	pinnedKuadrantNamespace.Store(nil)
 	pinnedKuadrantNamespacePersisted.Store(false)
+	pinnedKuadrantNamespaceFromEnv.Store(false)
 }
 
 func resetPin(t *testing.T) {
@@ -443,7 +445,7 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 		resetPin(t)
 		setTrustedKuadrantNamespace("kuadrant-system", true)
 		// CRs outside the trusted namespace are filtered out of the topology.
-		client := newTestDynamicClient(t, newTestKuadrant("tenant-b", 2), newTestKuadrant("tenant-a", 1))
+		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system"), newTestKuadrant("tenant-b", 2), newTestKuadrant("tenant-a", 1))
 		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
 		var logs []capturedLog
 		ctx := captureLogs(context.Background(), &logs)
@@ -464,7 +466,7 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 	t.Run("no Kuadrant CR anywhere: one info line", func(t *testing.T) {
 		resetPin(t)
 		setTrustedKuadrantNamespace("kuadrant-system", true)
-		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t), testOperatorNamespace)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system")), testOperatorNamespace)
 		var logs []capturedLog
 		ctx := captureLogs(context.Background(), &logs)
 
@@ -481,7 +483,7 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 	t.Run("logged again after the Kuadrant CR is recreated and deleted", func(t *testing.T) {
 		resetPin(t)
 		setTrustedKuadrantNamespace("kuadrant-system", true)
-		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t), testOperatorNamespace)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system")), testOperatorNamespace)
 		var logs []capturedLog
 		ctx := captureLogs(context.Background(), &logs)
 
@@ -502,7 +504,7 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 	t.Run("Kuadrant CR in the trusted namespace: nothing logged", func(t *testing.T) {
 		resetPin(t)
 		setTrustedKuadrantNamespace("kuadrant-system", true)
-		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t, newTestKuadrant("tenant", 1)), testOperatorNamespace)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system"), newTestKuadrant("tenant", 1)), testOperatorNamespace)
 		var logs []capturedLog
 		ctx := captureLogs(context.Background(), &logs)
 
@@ -511,6 +513,107 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 		}
 		if len(logs) != 0 {
 			t.Errorf("unexpected logs: %v", logs)
+		}
+	})
+}
+
+func newTestTopologyWithConfigMap(t *testing.T, cm *corev1.ConfigMap, kuadrants ...*kuadrantv1beta1.Kuadrant) *machinery.Topology {
+	t.Helper()
+	objects := []machinery.Object{&controller.RuntimeObject{Object: cm}}
+	for _, k := range kuadrants {
+		objects = append(objects, k)
+	}
+	topology, err := machinery.NewTopology(machinery.WithObjects(objects...))
+	if err != nil {
+		t.Fatalf("failed to create topology: %v", err)
+	}
+	return topology
+}
+
+// A ConfigMap deleted while the operator runs is recreated from the pinned
+// namespace; otherwise the next start would trust the oldest Kuadrant CR.
+func TestTrustedKuadrantNamespacePinnerRestoresDeletedConfigMap(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deleted ConfigMap is recreated with the pinned namespace and the topology label", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		client := newTestDynamicClient(t, newTestKuadrant("tenant", 1))
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+
+		if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := client.Resource(controller.ConfigMapsResource).Namespace(testOperatorNamespace).Get(ctx, TrustedKuadrantNamespaceConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("ConfigMap not recreated: %v", err)
+		}
+		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "kuadrant-system" {
+			t.Errorf("recreated with %q, want %q", ns, "kuadrant-system")
+		}
+		if obj.GetLabels()[kuadrant.TopologyLabel] != "true" {
+			t.Errorf("recreated without the topology label: %v", obj.GetLabels())
+		}
+		if ns, _ := trustedKuadrantNamespace(); ns != "kuadrant-system" {
+			t.Errorf("pin changed to %q", ns)
+		}
+	})
+
+	t.Run("not recreated when the namespace comes from the environment variable", func(t *testing.T) {
+		resetPin(t)
+		t.Setenv(EnvKuadrantNamespace, "kuadrant-system")
+		client := newTestDynamicClient(t)
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatal(err)
+		}
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+
+		if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, found := recordedTrustedNamespace(t, client); found {
+			t.Error("ConfigMap created although the namespace comes from the environment variable")
+		}
+	})
+
+	t.Run("an unwatched existing ConfigMap is labelled, not changed", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		existing := newTestTrustedNamespaceConfigMap("edited")
+		client := newTestDynamicClient(t, existing)
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+
+		if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		obj, err := client.Resource(controller.ConfigMapsResource).Namespace(testOperatorNamespace).Get(ctx, TrustedKuadrantNamespaceConfigMapName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "edited" {
+			t.Errorf("ConfigMap data changed to %q", ns)
+		}
+		if obj.GetLabels()[kuadrant.TopologyLabel] != "true" {
+			t.Errorf("ConfigMap not labelled: %v", obj.GetLabels())
+		}
+		// Edits take effect on restart only.
+		if ns, _ := trustedKuadrantNamespace(); ns != "kuadrant-system" {
+			t.Errorf("pin changed to %q", ns)
+		}
+	})
+
+	t.Run("no API call while the ConfigMap is watched", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		cm := newTestTrustedNamespaceConfigMap("kuadrant-system")
+		client := newTestDynamicClient(t, cm)
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+
+		if err := pinner.Reconcile(ctx, nil, newTestTopologyWithConfigMap(t, cm, newTestKuadrant("kuadrant-system", 1)), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if actions := client.Actions(); len(actions) != 0 {
+			t.Errorf("unexpected API calls: %v", actions)
 		}
 	})
 }

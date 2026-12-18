@@ -260,16 +260,18 @@ func (p *trustedKuadrantNamespacePinner) reportMissingTrustedKuadrant(ctx contex
 	}
 
 	logger := controller.LoggerFromContext(ctx).WithName("trustedKuadrantNamespacePinner")
-	var ignored []string
 	list, err := p.client.Resource(kuadrantv1beta1.KuadrantsResource).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
+		// Without the list, it is unknown whether Kuadrant CRs are ignored:
+		// report on a later reconciliation instead.
+		p.missingKuadrantLogged.Store(false)
 		logger.V(1).Info("failed to list Kuadrant CRs", "error", err.Error())
-	} else {
-		ignored = lo.Uniq(lo.FilterMap(list.Items, func(item unstructured.Unstructured, _ int) (string, bool) {
-			return item.GetNamespace(), item.GetNamespace() != trusted && item.GetDeletionTimestamp() == nil
-		}))
-		sort.Strings(ignored)
+		return
 	}
+	ignored := lo.Uniq(lo.FilterMap(list.Items, func(item unstructured.Unstructured, _ int) (string, bool) {
+		return item.GetNamespace(), item.GetNamespace() != trusted && item.GetDeletionTimestamp() == nil
+	}))
+	sort.Strings(ignored)
 	if len(ignored) > 0 {
 		logger.Error(fmt.Errorf("no Kuadrant CR in the trusted namespace %q", trusted),
 			"ignoring Kuadrant CRs in other namespaces; policies are not enforced until a Kuadrant CR exists in the trusted namespace or the trusted namespace is changed",

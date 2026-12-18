@@ -12,11 +12,14 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/kuadrant/policy-machinery/controller"
 	"github.com/kuadrant/policy-machinery/machinery"
+	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
@@ -498,6 +501,35 @@ func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.
 		}
 		if len(logs) != 2 {
 			t.Fatalf("got %d log lines, want 2: %v", len(logs), logs)
+		}
+	})
+
+	t.Run("a failed list is retried and then reported", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap("kuadrant-system"), newTestKuadrant("tenant-a", 1))
+		failures := 1
+		client.PrependReactor("list", "kuadrants", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failures > 0 {
+				failures--
+				return true, nil, apierrors.NewServiceUnavailable("try again")
+			}
+			return false, nil, nil
+		})
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+		var logs []capturedLog
+		ctx := captureLogs(context.Background(), &logs)
+
+		for range 2 {
+			if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reported := lo.Filter(logs, func(l capturedLog, _ int) bool {
+			return strings.Contains(l.msg, "no Kuadrant CR in the trusted namespace")
+		})
+		if len(reported) != 1 || !reported[0].error || !strings.Contains(reported[0].msg, `"ignoredNamespaces"=["tenant-a"]`) {
+			t.Errorf("got %v, want one error naming tenant-a", reported)
 		}
 	})
 

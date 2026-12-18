@@ -13,6 +13,11 @@ else
 INSTALL_COMMAND=sail-install
 endif
 
+# Registry for Istio images: Docker Hub through Google's mirror, like the kind
+# node image. Sail's default, gcr.io/istio-release, rejects anonymous pulls with
+# 403 Forbidden. Sail reads it from $(ISTIO_INSTALL_DIR)/sail/istio.yaml.
+ISTIO_HUB ?= mirror.gcr.io/istio
+
 # istioctl tool
 ISTIOCTL ?= $(LOCALBIN)/istioctl
 ISTIOCTL_VERSION ?= 1.29.1
@@ -24,8 +29,13 @@ $(ISTIOCTL_V_BINARY): $(LOCALBIN)
 	$(call go-install-tool,$(ISTIOCTL),istio.io/istio/istioctl/cmd/istioctl,$(ISTIOCTL_VERSION))
 
 .PHONY: istioctl-install
+# Images are pinned to ISTIOCTL_VERSION and pulled through mirror.gcr.io: an
+# istioctl built from source defaults to gcr.io/istio-testing/pilot:latest, a
+# moving development build. `istioctl install` waits for istiod itself.
 istioctl-install: istioctl ## Install istio.
-	$(ISTIOCTL) install -f $(ISTIO_INSTALL_DIR)/istio-operator.yaml -y
+	$(ISTIOCTL) install -f $(ISTIO_INSTALL_DIR)/istio-operator.yaml \
+		--set hub=$(ISTIO_HUB) --set tag=$(ISTIOCTL_VERSION) -y
+	$(MAKE) istio-wait-gatewayclass
 
 .PHONY: istioctl-uninstall
 istioctl-uninstall: istioctl ## Uninstall istio.
@@ -43,13 +53,19 @@ sail-install: helm
 	kubectl apply -f $(ISTIO_INSTALL_DIR)/sail/istio.yaml
 	$(MAKE) istio-wait-ready
 
-# Waits until istiod is running and has created the "istio" GatewayClass, so
-# that Gateways and tests can use it straight away. The GatewayClass is created
-# by istiod after it starts, so its existence is polled: `kubectl wait
-# --for=create` needs kubectl v1.31+, newer than the one used in CI.
+# Waits until the Sail Istio CR is Ready (istiod pods ready), then for the
+# GatewayClass.
 .PHONY: istio-wait-ready
 istio-wait-ready:
 	kubectl wait --timeout=300s istio/default --for=condition=Ready
+	$(MAKE) istio-wait-gatewayclass
+
+# Waits until istiod has created the "istio" GatewayClass and accepted it, so
+# that Gateways and tests can use it straight away. Its existence is polled
+# because `kubectl wait --for=create` needs kubectl v1.31+, newer than the one
+# used in CI.
+.PHONY: istio-wait-gatewayclass
+istio-wait-gatewayclass:
 	@for i in $$(seq 1 60); do \
 		kubectl get gatewayclass istio >/dev/null 2>&1 && exit 0; \
 		sleep 2; \

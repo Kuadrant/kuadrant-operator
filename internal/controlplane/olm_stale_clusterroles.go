@@ -43,13 +43,14 @@ var clusterRoleGVR = schema.GroupVersionResource{
 // staleOLMCRDVersions lists, per CRD, the versions a pre-consolidation CSV
 // declared it with. Keep in sync with the kubebuilder RBAC marker above.
 var staleOLMCRDVersions = []struct {
+	pkg      string
 	crd      string
 	versions []string
 }{
-	{"authorinos.operator.authorino.kuadrant.io", []string{"v1beta1"}},
-	{"authconfigs.authorino.kuadrant.io", []string{"v1beta1", "v1beta2", "v1beta3"}},
-	{"dnsrecords.kuadrant.io", []string{"v1alpha1"}},
-	{"dnshealthcheckprobes.kuadrant.io", []string{"v1alpha1"}},
+	{"authorino-operator", "authorinos.operator.authorino.kuadrant.io", []string{"v1beta1"}},
+	{"authorino-operator", "authconfigs.authorino.kuadrant.io", []string{"v1beta1", "v1beta2", "v1beta3"}},
+	{"dns-operator", "dnsrecords.kuadrant.io", []string{"v1alpha1"}},
+	{"dns-operator", "dnshealthcheckprobes.kuadrant.io", []string{"v1alpha1"}},
 }
 
 var olmPerCRDClusterRoleSuffixes = []string{"admin", "edit", "view"}
@@ -66,14 +67,39 @@ func staleOLMClusterRoleNames(crd string, versions []string) []string {
 	return names
 }
 
+// olmManagedStaleRoleCRDs reports, for each CRD in staleOLMCRDVersions that
+// exists, whether it carries OLM metadata. Call it before the migrations,
+// which strip that metadata.
+func (c *OLMCleaner) olmManagedStaleRoleCRDs(ctx context.Context) (map[string]bool, error) {
+	managed := make(map[string]bool, len(staleOLMCRDVersions))
+	for _, entry := range staleOLMCRDVersions {
+		crd, err := c.client.Resource(crdGVR).Get(ctx, entry.crd, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("getting CRD %s: %w", entry.crd, err)
+		}
+		managed[entry.crd] = hasOLMMetadata(crd)
+	}
+	return managed, nil
+}
+
 // removeStaleOLMClusterRoles deletes the OLM-generated per-CRD ClusterRoles of
-// the authorino-operator and dns-operator CRDs, unless the CRD is still
-// managed by OLM (for example, by a separate OLM install of one of those
-// operators, which would recreate them anyway). It returns the names of the
-// deleted ClusterRoles.
-func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context) ([]string, error) {
+// the authorino-operator and dns-operator CRDs. olmManaged holds, per CRD,
+// whether it carried OLM metadata before the migrations ran (see
+// olmManagedStaleRoleCRDs); retired holds the packages whose CSV the
+// migrations deleted in this run. The ClusterRoles of a CRD that OLM still
+// managed are kept unless its package was retired: a live OLM install, for
+// example in another namespace or one whose migration failed, keeps them. It
+// returns the names of the deleted ClusterRoles.
+func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context, olmManaged, retired map[string]bool) ([]string, error) {
 	var deleted []string
 	for _, entry := range staleOLMCRDVersions {
+		if olmManaged[entry.crd] && !retired[entry.pkg] {
+			c.logger.V(1).Info("CRD still managed by a live OLM install, keeping its ClusterRoles", "crd", entry.crd)
+			continue
+		}
 		crd, err := c.client.Resource(crdGVR).Get(ctx, entry.crd, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -82,10 +108,6 @@ func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context) ([]string, 
 				continue
 			}
 			return deleted, fmt.Errorf("getting CRD %s: %w", entry.crd, err)
-		}
-		if hasOLMMetadata(crd) {
-			c.logger.V(1).Info("CRD still managed by OLM, keeping its ClusterRoles", "crd", entry.crd)
-			continue
 		}
 
 		for _, name := range staleOLMClusterRoleNames(entry.crd, entry.versions) {
@@ -130,7 +152,7 @@ func (c *OLMCleaner) deleteOLMGeneratedClusterRole(ctx context.Context, name str
 }
 
 // hasOLMMetadata reports whether obj carries OLM labels or a CSV ownerReference,
-// i.e. whether OLM still manages it. migrateXxx strips both from the CRDs.
+// i.e. whether OLM manages it. migrateXxx strips both from the CRDs.
 func hasOLMMetadata(obj *unstructured.Unstructured) bool {
 	for k := range obj.GetLabels() {
 		if strings.HasPrefix(k, "olm.") || strings.HasPrefix(k, "operators.coreos.com/") {

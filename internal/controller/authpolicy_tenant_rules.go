@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/policy-machinery/machinery"
@@ -150,18 +151,46 @@ type errSecretReferencesNotAllowed struct {
 	rules []string
 }
 
-// maxListedRejectedRules bounds the rules named in the condition message, which
-// the AuthPolicy CRD limits to 32768 characters.
-const maxListedRejectedRules = 20
+// maxListedRejectedRulesLength bounds the length of the rule names listed in
+// the condition message, which the AuthPolicy CRD limits to 32768 characters.
+// Rule names have no length limit of their own.
+const maxListedRejectedRulesLength = 4096
 
 func (e errSecretReferencesNotAllowed) Error() string {
-	rules := strings.Join(e.rules, ", ")
-	if len(e.rules) > maxListedRejectedRules {
-		rules = fmt.Sprintf("%s and %d more", strings.Join(e.rules[:maxListedRejectedRules], ", "), len(e.rules)-maxListedRejectedRules)
-	}
 	return fmt.Sprintf("rules %s reference Secrets, which is only allowed for AuthPolicies in the Kuadrant namespace, "+
 		"in the namespace of the Gateway, or in a namespace listed in %s; all requests to the affected routes are denied",
-		rules, EnvAuthPolicySecretRefNamespaces)
+		listRejectedRules(e.rules, maxListedRejectedRulesLength), EnvAuthPolicySecretRefNamespaces)
+}
+
+// listRejectedRules joins rules, keeping the result within about maxLength
+// characters: names that do not fit are counted as "and N more", and a first
+// name that alone is too long is cut.
+func listRejectedRules(rules []string, maxLength int) string {
+	var b strings.Builder
+	listed := 0
+	for _, rule := range rules {
+		sep := ""
+		if listed > 0 {
+			sep = ", "
+		}
+		if b.Len()+len(sep)+len(rule) > maxLength {
+			if listed == 0 {
+				cut := rule[:maxLength]
+				for !utf8.ValidString(cut) { // do not split a multi-byte character
+					cut = cut[:len(cut)-1]
+				}
+				b.WriteString(cut + "...")
+				listed = 1
+			}
+			break
+		}
+		b.WriteString(sep + rule)
+		listed++
+	}
+	if omitted := len(rules) - listed; omitted > 0 {
+		fmt.Fprintf(&b, " and %d more", omitted)
+	}
+	return b.String()
 }
 
 func (e errSecretReferencesNotAllowed) Reason() gatewayapiv1alpha2.PolicyConditionReason {

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/policy-machinery/machinery"
@@ -289,16 +290,46 @@ func TestSecretReferenceTypesCoverAuthorinoAPI(t *testing.T) {
 }
 
 func TestErrSecretReferencesNotAllowedBoundsTheMessage(t *testing.T) {
-	rules := make([]string, 1000)
-	for i := range rules {
-		rules[i] = fmt.Sprintf("metadata.a-fairly-long-rule-name-number-%04d", i)
+	names := func(n, length int) []string {
+		rules := make([]string, n)
+		for i := range rules {
+			rules[i] = fmt.Sprintf("metadata.%0*d", length-len("metadata."), i)
+		}
+		return rules
 	}
-	msg := errSecretReferencesNotAllowed{rules: rules}.Error()
-	if len(msg) > 32768 {
-		t.Errorf("message is %d characters, above the condition message limit", len(msg))
+	testCases := []struct {
+		name    string
+		rules   []string
+		listed  int
+		omitted string
+	}{
+		{name: "many short names", rules: names(1000, 44), listed: 89, omitted: "and 911 more"},
+		{name: "few long names", rules: names(20, 2000), listed: 2, omitted: "and 18 more"},
+		{name: "one very long name", rules: names(1, 40000), listed: 0, omitted: ""},
+		{name: "few short names", rules: names(3, 20), listed: 3, omitted: ""},
+		{name: "one very long multi-byte name", rules: []string{"metadata." + strings.Repeat("é", 20000)}, listed: 0, omitted: ""},
 	}
-	if !strings.Contains(msg, rules[0]) || !strings.Contains(msg, "and 980 more") {
-		t.Errorf("message does not list the first rules and the omitted count: %s", msg)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := errSecretReferencesNotAllowed{rules: tc.rules}.Error()
+			if len(msg) > 32768 {
+				t.Fatalf("message is %d characters, above the condition message limit", len(msg))
+			}
+			for i, rule := range tc.rules[:tc.listed] {
+				if !strings.Contains(msg, rule) {
+					t.Errorf("rule %d is not listed", i)
+				}
+			}
+			if tc.omitted != "" && !strings.Contains(msg, tc.omitted) {
+				t.Errorf("message does not end the list with %q", tc.omitted)
+			}
+			if !utf8.ValidString(msg) {
+				t.Error("message is not valid UTF-8")
+			}
+			if tc.omitted == "" && strings.Contains(msg, " more") {
+				t.Errorf("unexpected omitted count in %q", msg[:200])
+			}
+		})
 	}
 }
 

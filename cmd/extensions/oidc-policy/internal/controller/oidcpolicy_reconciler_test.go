@@ -12,6 +12,7 @@ import (
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
 	"github.com/kuadrant/kuadrant-operator/cmd/extensions/oidc-policy/api/v1alpha1"
 )
 
@@ -114,6 +115,48 @@ func TestClaimPredicate(t *testing.T) {
 			value:    "user@example.com",
 			identity: map[string]interface{}{"sub": "1234567890"},
 			want:     false,
+		},
+		{
+			name:     "dotted key reads a nested list claim",
+			claim:    "realm_access.roles",
+			value:    "admin",
+			identity: map[string]interface{}{"realm_access": map[string]interface{}{"roles": []interface{}{"user", "admin"}}},
+			want:     true,
+		},
+		{
+			name:     "dotted key reads a nested scalar claim",
+			claim:    "address.country",
+			value:    "JP",
+			identity: map[string]interface{}{"address": map[string]interface{}{"country": "JP"}},
+			want:     true,
+		},
+		{
+			name:     "dotted key with missing parent claim",
+			claim:    "realm_access.roles",
+			value:    "admin",
+			identity: map[string]interface{}{"sub": "1234567890"},
+			want:     false,
+		},
+		{
+			name:     "dotted key with missing leaf claim",
+			claim:    "realm_access.roles",
+			value:    "admin",
+			identity: map[string]interface{}{"realm_access": map[string]interface{}{}},
+			want:     false,
+		},
+		{
+			name:     "dotted key whose parent is not an object",
+			claim:    "realm_access.roles",
+			value:    "admin",
+			identity: map[string]interface{}{"realm_access": "admin"},
+			want:     false,
+		},
+		{
+			name:     "quote and backslash in key segments are matched literally",
+			claim:    `a"b.c\d`,
+			value:    "v",
+			identity: map[string]interface{}{`a"b`: map[string]interface{}{`c\d`: "v"}},
+			want:     true,
 		},
 	}
 
@@ -736,29 +779,39 @@ func TestCookieHeadersQuoteValues(t *testing.T) {
 	}
 }
 
-func TestBuildMainAuthPolicyRejectsCRLFInTokenSource(t *testing.T) {
+func TestBuildAuthPoliciesRejectInvalidTokenSource(t *testing.T) {
 	cases := map[string]struct {
 		tokenSource *authorinov1beta3.Credentials
 		wantErr     bool
 	}{
-		"prefix":         {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer"}}, false},
-		"prefix with LF": {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\nX-Injected: 1"}}, true},
-		"prefix with CR": {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\r"}}, true},
-		"cookie":         {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt"}}, false},
-		"cookie with LF": {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\nX-Injected: 1"}}, true},
-		"cookie with CR": {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\r"}}, true},
+		"prefix":                      {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer"}}, false},
+		"prefix with LF":              {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\nX-Injected: 1"}}, true},
+		"prefix with CR":              {&authorinov1beta3.Credentials{AuthorizationHeader: &authorinov1beta3.Prefixed{Prefix: "Bearer\r"}}, true},
+		"cookie":                      {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt"}}, false},
+		"cookie with LF":              {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\nX-Injected: 1"}}, true},
+		"cookie with CR":              {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt\r"}}, true},
+		"cookie with prefix and dash": {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "__Host-jwt"}}, false},
+		"cookie with attribute":       {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt=x; Domain=evil.example; a"}}, true},
+		"cookie with space":           {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "my jwt"}}, true},
+		"cookie with semicolon":       {&authorinov1beta3.Credentials{Cookie: &authorinov1beta3.Named{Name: "jwt;"}}, true},
+	}
+	builders := map[string]func(*v1alpha1.OIDCPolicy, *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error){
+		"main":     buildMainAuthPolicy,
+		"callback": buildCallbackAuthPolicy,
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			pol := &v1alpha1.OIDCPolicy{}
-			pol.Spec.Provider = &v1alpha1.Provider{IssuerURL: "https://issuer.example.com", ClientID: "client"}
-			pol.Spec.Auth = &v1alpha1.Auth{TokenSource: tc.tokenSource}
-			igw := &ingressGatewayInfo{Hostname: "example.com", Protocol: gatewayapiv1.HTTPProtocolType, Port: 80}
+		for builderName, build := range builders {
+			t.Run(builderName+"/"+name, func(t *testing.T) {
+				pol := &v1alpha1.OIDCPolicy{}
+				pol.Spec.Provider = &v1alpha1.Provider{IssuerURL: "https://issuer.example.com", ClientID: "client"}
+				pol.Spec.Auth = &v1alpha1.Auth{TokenSource: tc.tokenSource}
+				igw := &ingressGatewayInfo{Hostname: "example.com", Protocol: gatewayapiv1.HTTPProtocolType, Port: 80}
 
-			_, err := buildMainAuthPolicy(pol, igw)
-			if gotErr := err != nil; gotErr != tc.wantErr {
-				t.Errorf("buildMainAuthPolicy error = %v, wantErr %v", err, tc.wantErr)
-			}
-		})
+				_, err := build(pol, igw)
+				if gotErr := err != nil; gotErr != tc.wantErr {
+					t.Errorf("build %s AuthPolicy error = %v, wantErr %v", builderName, err, tc.wantErr)
+				}
+			})
+		}
 	}
 }

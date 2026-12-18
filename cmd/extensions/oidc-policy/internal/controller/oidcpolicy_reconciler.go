@@ -13,6 +13,7 @@ import (
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/policy-machinery/machinery"
 	"github.com/samber/lo"
+	"golang.org/x/net/http/httpguts"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -299,16 +300,28 @@ func (r *OIDCPolicyReconciler) reconcileHTTPRoute(ctx context.Context, desired *
 // types yields false rather than erroring, so the `in` branch only applies when the
 // claim is actually a list.
 //
-// Accessing a missing key raises a no_such_key error in CEL rather than yielding
-// false, so the predicate is guarded with has() on the identity and an `in` check on
-// the claim key; a token that lacks the claim then evaluates to false instead of
-// failing the whole authorization expression.
+// A dotted key such as "realm_access.roles" is a path to a nested claim, as it was
+// when the key was written into the expression as a field selection. Each segment
+// is quoted as a CEL string literal and read with index notation, which also works
+// for keys like "custom:role". The value is quoted the same way.
 //
-// The claim key and value are user input, so both are quoted as CEL string literals
-// and the key uses index notation, which also works for keys like "custom:role".
+// Accessing a missing key raises a no_such_key error in CEL rather than yielding
+// false, so every segment is guarded with an `in` check (and a map type check below
+// the top level); a token that lacks the claim then evaluates to false instead of
+// failing the whole authorization expression.
 func claimPredicate(k, v string) string {
-	key, val := strconv.Quote(k), strconv.Quote(v)
-	return fmt.Sprintf(`has(auth.identity) && %s in auth.identity && (auth.identity[%s] == %s || (type(auth.identity[%s]) == list && %s in auth.identity[%s]))`, key, key, val, key, val, key)
+	guards := []string{"has(auth.identity)"}
+	path := "auth.identity"
+	for i, seg := range strings.Split(k, ".") {
+		if i > 0 {
+			guards = append(guards, fmt.Sprintf("type(%s) == map", path))
+		}
+		seg = strconv.Quote(seg)
+		guards = append(guards, fmt.Sprintf("%s in %s", seg, path))
+		path = fmt.Sprintf("%s[%s]", path, seg)
+	}
+	val := strconv.Quote(v)
+	return fmt.Sprintf(`%s && (%s == %s || (type(%s) == list && %s in %s))`, strings.Join(guards, " && "), path, val, path, val, path)
 }
 
 func buildTargetCookieExpression(hostname string, protocol gatewayapiv1.ProtocolType) string {
@@ -472,6 +485,9 @@ allow = true`, baseURL, igwURL, authorizeURL)
 }
 
 func buildCallbackAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	if err := validateTokenSource(pol.GetTokenSource()); err != nil {
+		return nil, err
+	}
 	igwURL := igw.GetURL()
 	tokenRequestURL, err := pol.GetTokenRequestURL()
 	if err != nil {
@@ -682,7 +698,7 @@ func credentialsSource(tokenSource *authorinov1beta3.Credentials) authorinov1bet
 	}
 }
 
-// validateTokenSource rejects CR and LF in values that end up in response headers.
+// validateTokenSource checks the token source values that end up in response headers.
 func validateTokenSource(tokenSource *authorinov1beta3.Credentials) error {
 	switch tokenSource.GetType() {
 	case authorinov1beta3.AuthorizationHeaderCredentials:
@@ -690,8 +706,9 @@ func validateTokenSource(tokenSource *authorinov1beta3.Credentials) error {
 			return fmt.Errorf("tokenSource.authorizationHeader.prefix must not contain CR or LF")
 		}
 	case authorinov1beta3.CookieCredentials:
-		if strings.ContainsAny(tokenSource.Cookie.Name, "\r\n") {
-			return fmt.Errorf("tokenSource.cookie.name must not contain CR or LF")
+		// RFC 6265 cookie-name is an RFC 7230 token, the same rule as a header field name.
+		if !httpguts.ValidHeaderFieldName(tokenSource.Cookie.Name) {
+			return fmt.Errorf("tokenSource.cookie.name must be an RFC 6265 cookie name (no control characters, spaces or separators)")
 		}
 	}
 	return nil

@@ -7,7 +7,9 @@ The operator uses a single `Kuadrant` CR, and creates Authorino, Limitador and t
 - the namespace in the `KUADRANT_NAMESPACE` environment variable of the operator, if set;
 - otherwise the namespace recorded in the `kuadrant-trusted-namespace` ConfigMap, under the `namespace` key, in the operator's namespace.
 
-If neither is set (including when the ConfigMap's `namespace` entry is missing or empty), the operator records the namespace of the oldest `Kuadrant` CR in that ConfigMap: on upgrade, the CR that was already in use; on a new install, the first one created. Create your `Kuadrant` CR before giving other users access to the cluster, or set `KUADRANT_NAMESPACE`.
+If neither is set (including when the ConfigMap's `namespace` entry is missing or empty), the operator records the namespace of the oldest `Kuadrant` CR in that ConfigMap: on upgrade, the CR that was already in use; on a new install, the first one created. Create your `Kuadrant` CR before giving other users access to the cluster, or set `KUADRANT_NAMESPACE`. After upgrading, check that the ConfigMap names your namespace (`kubectl get configmap kuadrant-trusted-namespace -n <operator-namespace> -o jsonpath='{.data.namespace}'`); if another `Kuadrant` CR was older than yours, its namespace is recorded instead.
+
+If the trusted namespace has no `Kuadrant` CR, the operator uses none: `Kuadrant` CRs in other namespaces are ignored, the gateways' Kuadrant configuration is removed, and policies are not enforced (they report `Enforced=False`). The operator logs an error naming the ignored namespaces.
 
 To move Kuadrant to another namespace, set `KUADRANT_NAMESPACE` (with OLM, in the Subscription's `spec.config.env`), or edit the ConfigMap and restart the operator.
 

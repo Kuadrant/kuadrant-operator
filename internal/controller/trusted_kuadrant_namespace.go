@@ -148,14 +148,21 @@ type trustedKuadrantNamespacePinner struct {
 	// writeFailureLogged keeps a persistently failing write from logging an
 	// error on every reconciliation.
 	writeFailureLogged atomic.Bool
+	// missingKuadrantLogged keeps a trusted namespace without a Kuadrant CR from
+	// being logged on every reconciliation; it is reset once one appears.
+	missingKuadrantLogged atomic.Bool
 }
 
 func newTrustedKuadrantNamespacePinner(client dynamic.Interface, operatorNamespace string) *trustedKuadrantNamespacePinner {
 	return &trustedKuadrantNamespacePinner{client: client, operatorNamespace: operatorNamespace}
 }
 
-func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []controller.ResourceEvent, topology *machinery.Topology, _ error, _ *sync.Map) error {
-	if trustAnyKuadrantNamespace.Load() || pinnedKuadrantNamespacePersisted.Load() {
+func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []controller.ResourceEvent, topology *machinery.Topology, _ error, state *sync.Map) error {
+	if trustAnyKuadrantNamespace.Load() {
+		return nil
+	}
+	if pinnedKuadrantNamespacePersisted.Load() {
+		p.reportMissingTrustedKuadrant(ctx, topology, state)
 		return nil
 	}
 
@@ -190,6 +197,41 @@ func (p *trustedKuadrantNamespacePinner) Reconcile(ctx context.Context, _ []cont
 	}
 	logger.Info("recorded the trusted Kuadrant namespace", "namespace", ns, "configmap", fmt.Sprintf("%s/%s", p.operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
 	return nil
+}
+
+// reportMissingTrustedKuadrant logs, once, that the trusted namespace has no
+// Kuadrant CR. The operator then honours no Kuadrant CR at all, so the data
+// plane configuration is removed and policies are not enforced. Kuadrant CRs
+// in other namespaces are not in the topology, so they are listed to tell a
+// misconfigured trusted namespace from one whose CR is not created yet.
+func (p *trustedKuadrantNamespacePinner) reportMissingTrustedKuadrant(ctx context.Context, topology *machinery.Topology, state *sync.Map) {
+	trusted, pinned := trustedKuadrantNamespace()
+	if !pinned || GetKuadrantFromTopology(topology, state) != nil {
+		p.missingKuadrantLogged.Store(false)
+		return
+	}
+	if !p.missingKuadrantLogged.CompareAndSwap(false, true) {
+		return
+	}
+
+	logger := controller.LoggerFromContext(ctx).WithName("trustedKuadrantNamespacePinner")
+	var ignored []string
+	list, err := p.client.Resource(kuadrantv1beta1.KuadrantsResource).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		logger.V(1).Info("failed to list Kuadrant CRs", "error", err.Error())
+	} else {
+		ignored = lo.Uniq(lo.FilterMap(list.Items, func(item unstructured.Unstructured, _ int) (string, bool) {
+			return item.GetNamespace(), item.GetNamespace() != trusted && item.GetDeletionTimestamp() == nil
+		}))
+		sort.Strings(ignored)
+	}
+	if len(ignored) > 0 {
+		logger.Error(fmt.Errorf("no Kuadrant CR in the trusted namespace %q", trusted),
+			"ignoring Kuadrant CRs in other namespaces; policies are not enforced until a Kuadrant CR exists in the trusted namespace or the trusted namespace is changed",
+			"trustedNamespace", trusted, "ignoredNamespaces", ignored, "envVar", EnvKuadrantNamespace, "configmap", fmt.Sprintf("%s/%s", p.operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
+		return
+	}
+	logger.Info("no Kuadrant CR in the trusted namespace; policies are not enforced until one is created there", "trustedNamespace", trusted)
 }
 
 // pinTrustedKuadrantNamespace records namespace in the ConfigMap unless another

@@ -4,10 +4,12 @@ package controllers
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/kuadrant/policy-machinery/controller"
 	"github.com/kuadrant/policy-machinery/machinery"
 	corev1 "k8s.io/api/core/v1"
@@ -422,4 +424,93 @@ func TestKuadrantWatcherPredicateDropsUntrustedNamespaces(t *testing.T) {
 	if !p.Delete(event.TypedDeleteEvent[*kuadrantv1beta1.Kuadrant]{Object: tenant}) {
 		t.Error("delete must pass so the CR leaves the topology")
 	}
+}
+
+type capturedLog struct {
+	error bool
+	msg   string
+}
+
+func captureLogs(ctx context.Context, logs *[]capturedLog) context.Context {
+	sink := funcr.New(func(prefix, args string) {
+		*logs = append(*logs, capturedLog{error: strings.Contains(args, `"error"`), msg: args})
+	}, funcr.Options{})
+	return controller.LoggerIntoContext(ctx, sink)
+}
+
+func TestTrustedKuadrantNamespacePinnerReportsMissingTrustedKuadrant(t *testing.T) {
+	t.Run("Kuadrant CRs only in other namespaces: one error naming them", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		// CRs outside the trusted namespace are filtered out of the topology.
+		client := newTestDynamicClient(t, newTestKuadrant("tenant-b", 2), newTestKuadrant("tenant-a", 1))
+		pinner := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace)
+		var logs []capturedLog
+		ctx := captureLogs(context.Background(), &logs)
+
+		for range 3 {
+			if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(logs) != 1 {
+			t.Fatalf("got %d log lines, want 1: %v", len(logs), logs)
+		}
+		if !logs[0].error || !strings.Contains(logs[0].msg, `"ignoredNamespaces"=["tenant-a" "tenant-b"]`) {
+			t.Errorf("unexpected log: %s", logs[0].msg)
+		}
+	})
+
+	t.Run("no Kuadrant CR anywhere: one info line", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t), testOperatorNamespace)
+		var logs []capturedLog
+		ctx := captureLogs(context.Background(), &logs)
+
+		for range 2 {
+			if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t), nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(logs) != 1 || logs[0].error {
+			t.Fatalf("got %v, want one info line", logs)
+		}
+	})
+
+	t.Run("logged again after the Kuadrant CR is recreated and deleted", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t), testOperatorNamespace)
+		var logs []capturedLog
+		ctx := captureLogs(context.Background(), &logs)
+
+		for _, topology := range []*machinery.Topology{
+			newTestKuadrantTopology(t),
+			newTestKuadrantTopology(t, newTestKuadrant("kuadrant-system", 1)),
+			newTestKuadrantTopology(t),
+		} {
+			if err := pinner.Reconcile(ctx, nil, topology, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(logs) != 2 {
+			t.Fatalf("got %d log lines, want 2: %v", len(logs), logs)
+		}
+	})
+
+	t.Run("Kuadrant CR in the trusted namespace: nothing logged", func(t *testing.T) {
+		resetPin(t)
+		setTrustedKuadrantNamespace("kuadrant-system", true)
+		pinner := newTrustedKuadrantNamespacePinner(newTestDynamicClient(t, newTestKuadrant("tenant", 1)), testOperatorNamespace)
+		var logs []capturedLog
+		ctx := captureLogs(context.Background(), &logs)
+
+		if err := pinner.Reconcile(ctx, nil, newTestKuadrantTopology(t, newTestKuadrant("kuadrant-system", 2)), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if len(logs) != 0 {
+			t.Errorf("unexpected logs: %v", logs)
+		}
+	})
 }

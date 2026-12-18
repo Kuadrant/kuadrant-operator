@@ -815,3 +815,29 @@ func TestBuildAuthPoliciesRejectInvalidTokenSource(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildMainAuthPolicyLimitsClaimDepth(t *testing.T) {
+	cases := map[string]struct {
+		claim   string
+		wantErr bool
+	}{
+		"top-level claim": {"email", false},
+		"nested claim":    {"realm_access.roles", false},
+		"10 segments":     {strings.TrimSuffix(strings.Repeat("a.", 10), "."), false},
+		"11 segments":     {strings.TrimSuffix(strings.Repeat("a.", 11), "."), true},
+		"10000 segments":  {strings.TrimSuffix(strings.Repeat("a.", 10000), "."), true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			pol := &v1alpha1.OIDCPolicy{}
+			pol.Spec.Provider = &v1alpha1.Provider{IssuerURL: "https://issuer.example.com", ClientID: "client"}
+			pol.Spec.Auth = &v1alpha1.Auth{Claims: map[string]string{tc.claim: "v"}}
+			igw := &ingressGatewayInfo{Hostname: "example.com", Protocol: gatewayapiv1.HTTPProtocolType, Port: 80}
+
+			_, err := buildMainAuthPolicy(pol, igw)
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("buildMainAuthPolicy error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

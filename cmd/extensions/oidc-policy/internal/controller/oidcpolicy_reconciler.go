@@ -309,6 +309,9 @@ func (r *OIDCPolicyReconciler) reconcileHTTPRoute(ctx context.Context, desired *
 // false, so every segment is guarded with an `in` check (and a map type check below
 // the top level); a token that lacks the claim then evaluates to false instead of
 // failing the whole authorization expression.
+// maxClaimPathSegments bounds the depth of a dotted claim path.
+const maxClaimPathSegments = 10
+
 func claimPredicate(k, v string) string {
 	guards := []string{"has(auth.identity)"}
 	path := "auth.identity"
@@ -350,6 +353,10 @@ func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*ku
 
 	if len(claims) > 0 {
 		for k, v := range claims {
+			// claimPredicate repeats the parent path for every segment, so its size grows with the square of the depth.
+			if strings.Count(k, ".") >= maxClaimPathSegments {
+				return nil, fmt.Errorf("claim %q has more than %d dot-separated segments", k, maxClaimPathSegments)
+			}
 			authPatterns = append(authPatterns, authorinov1beta3.PatternExpressionOrRef{
 				CelPredicate: authorinov1beta3.CelPredicate{
 					Predicate: claimPredicate(k, v),

@@ -358,6 +358,16 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 			func(v kuadrantv1.MergeableCallbackSpec) authorinov1beta3.CallbackSpec { return v.CallbackSpec })
 	}
 
+	// A rejected rule denies the whole route rule, not only its own section.
+	// Authorino ANDs authorization rules, so this also overrides rules from
+	// trusted policies on the same path; that is intended. Dropping only the
+	// rejected rule is not safe: without an identity rule Authorino allows
+	// anonymous access, and authorization rules may depend on the metadata or
+	// identity the dropped rule would have provided. The impact stays within
+	// the namespace that defined the rule: policy targetRefs are
+	// namespace-local and Gateway namespaces are trusted, so a rejected rule
+	// always comes from a policy on a route in its own namespace and only
+	// denies requests to that route.
 	if len(rules.rejected) > 0 {
 		logger := controller.LoggerFromContext(ctx).WithName("AuthConfigsReconciler")
 		for _, rule := range rules.rejected {

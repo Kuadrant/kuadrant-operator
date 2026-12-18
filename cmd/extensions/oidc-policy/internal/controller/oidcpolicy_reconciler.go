@@ -7,11 +7,13 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/policy-machinery/machinery"
 	"github.com/samber/lo"
+	"golang.org/x/net/http/httpguts"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -298,20 +300,42 @@ func (r *OIDCPolicyReconciler) reconcileHTTPRoute(ctx context.Context, desired *
 // types yields false rather than erroring, so the `in` branch only applies when the
 // claim is actually a list.
 //
-// Accessing a missing field with dot notation raises a no_such_field error in CEL
-// rather than yielding false, so the predicate is guarded with has() on the identity
-// and the claim key; a token that lacks the claim then evaluates to false instead of
+// A dotted key such as "realm_access.roles" is a path to a nested claim, as it was
+// when the key was written into the expression as a field selection. Each segment
+// is quoted as a CEL string literal and read with index notation, which also works
+// for keys like "custom:role". The value is quoted the same way.
+//
+// Accessing a missing key raises a no_such_key error in CEL rather than yielding
+// false, so every segment is guarded with an `in` check (and a map type check below
+// the top level); a token that lacks the claim then evaluates to false instead of
 // failing the whole authorization expression.
+// maxClaimPathSegments bounds the depth of a dotted claim path.
+const maxClaimPathSegments = 10
+
 func claimPredicate(k, v string) string {
-	return fmt.Sprintf(`has(auth.identity) && has(auth.identity.%s) && (auth.identity.%s == "%s" || (type(auth.identity.%s) == list && "%s" in auth.identity.%s))`, k, k, v, k, v, k)
+	guards := []string{"has(auth.identity)"}
+	path := "auth.identity"
+	for i, seg := range strings.Split(k, ".") {
+		if i > 0 {
+			guards = append(guards, fmt.Sprintf("type(%s) == map", path))
+		}
+		seg = strconv.Quote(seg)
+		guards = append(guards, fmt.Sprintf("%s in %s", seg, path))
+		path = fmt.Sprintf("%s[%s]", path, seg)
+	}
+	val := strconv.Quote(v)
+	return fmt.Sprintf(`%s && (%s == %s || (type(%s) == list && %s in %s))`, strings.Join(guards, " && "), path, val, path, val, path)
 }
 
 func buildTargetCookieExpression(hostname string, protocol gatewayapiv1.ProtocolType) string {
 	return fmt.Sprintf(`
-"target=" + request.url_path + (has(request.query) && request.query != "" ? "?" + request.query : "") + "; domain=%s; HttpOnly; %s SameSite=Lax; Path=/; Max-Age=3600"`, hostname, getSecureFlag(protocol))
+"target=" + request.url_path + (has(request.query) && request.query != "" ? "?" + request.query : "") + %s`, cookieAttributes(hostname, protocol))
 }
 
 func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	if err := validateTokenSource(pol.GetTokenSource()); err != nil {
+		return nil, err
+	}
 	authorizeURL, err := pol.GetAuthorizeURL(igw.GetURL())
 	if err != nil {
 		return nil, err
@@ -329,6 +353,10 @@ func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*ku
 
 	if len(claims) > 0 {
 		for k, v := range claims {
+			// claimPredicate repeats the parent path for every segment, so its size grows with the square of the depth.
+			if strings.Count(k, ".") >= maxClaimPathSegments {
+				return nil, fmt.Errorf("claim %q has more than %d dot-separated segments", k, maxClaimPathSegments)
+			}
 			authPatterns = append(authPatterns, authorinov1beta3.PatternExpressionOrRef{
 				CelPredicate: authorinov1beta3.CelPredicate{
 					Predicate: claimPredicate(k, v),
@@ -354,7 +382,7 @@ func buildMainAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*ku
 			},
 		}
 		if pol.Spec.Provider.IssuerURL != "" {
-			authorization["oidc"].Conditions[0].Predicate = fmt.Sprintf(`auth.identity.iss == "%s"`, pol.Spec.Provider.IssuerURL)
+			authorization["oidc"].Conditions[0].Predicate = fmt.Sprintf(`auth.identity.iss == %s`, strconv.Quote(pol.Spec.Provider.IssuerURL))
 		}
 	}
 
@@ -464,6 +492,9 @@ allow = true`, baseURL, igwURL, authorizeURL)
 }
 
 func buildCallbackAuthPolicy(pol *v1alpha1.OIDCPolicy, igw *ingressGatewayInfo) (*kuadrantv1.AuthPolicy, error) {
+	if err := validateTokenSource(pol.GetTokenSource()); err != nil {
+		return nil, err
+	}
 	igwURL := igw.GetURL()
 	tokenRequestURL, err := pol.GetTokenRequestURL()
 	if err != nil {
@@ -674,12 +705,28 @@ func credentialsSource(tokenSource *authorinov1beta3.Credentials) authorinov1bet
 	}
 }
 
+// validateTokenSource checks the token source values that end up in response headers.
+func validateTokenSource(tokenSource *authorinov1beta3.Credentials) error {
+	switch tokenSource.GetType() {
+	case authorinov1beta3.AuthorizationHeaderCredentials:
+		if strings.ContainsAny(tokenSource.AuthorizationHeader.Prefix, "\r\n") {
+			return fmt.Errorf("tokenSource.authorizationHeader.prefix must not contain CR or LF")
+		}
+	case authorinov1beta3.CookieCredentials:
+		// RFC 6265 cookie-name is an RFC 7230 token, the same rule as a header field name.
+		if !httpguts.ValidHeaderFieldName(tokenSource.Cookie.Name) {
+			return fmt.Errorf("tokenSource.cookie.name must be an RFC 6265 cookie name (no control characters, spaces or separators)")
+		}
+	}
+	return nil
+}
+
 func credentialsHeader(tokenSource *authorinov1beta3.Credentials, igw *ingressGatewayInfo) map[string]authorinov1beta3.ValueOrSelector {
 	headers := make(map[string]authorinov1beta3.ValueOrSelector)
 	headers["location"] = authorinov1beta3.ValueOrSelector{Expression: "auth.authorization.location.location"}
 	switch tokenSource.GetType() {
 	case authorinov1beta3.AuthorizationHeaderCredentials:
-		headers["Authorization"] = authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fmt.Sprintf(`"%s " + auth.metadata.token.id_token`, tokenSource.AuthorizationHeader.Prefix))}
+		headers["Authorization"] = authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fmt.Sprintf(`%s + auth.metadata.token.id_token`, strconv.Quote(tokenSource.AuthorizationHeader.Prefix+" ")))}
 	case authorinov1beta3.CustomHeaderCredentials:
 		headers[tokenSource.CustomHeader.Name] = authorinov1beta3.ValueOrSelector{Expression: "auth.metadata.token.id_token"}
 	case authorinov1beta3.CookieCredentials:
@@ -692,8 +739,13 @@ func credentialsHeader(tokenSource *authorinov1beta3.Credentials, igw *ingressGa
 
 func cookieHeader(cookieName string, igw *ingressGatewayInfo) authorinov1beta3.ValueOrSelector {
 	return authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fmt.Sprintf(`
-"%s=" + auth.metadata.token.id_token + "; domain=%s; HttpOnly; %s SameSite=Lax; Path=/; Max-Age=3600"
-`, cookieName, igw.Hostname, getSecureFlag(igw.Protocol)))}
+%s + auth.metadata.token.id_token + %s
+`, strconv.Quote(cookieName+"="), cookieAttributes(igw.Hostname, igw.Protocol)))}
+}
+
+// cookieAttributes returns the attributes that follow a cookie value as a quoted CEL string literal.
+func cookieAttributes(hostname string, protocol gatewayapiv1.ProtocolType) string {
+	return strconv.Quote(fmt.Sprintf("; domain=%s; HttpOnly; %s SameSite=Lax; Path=/; Max-Age=3600", hostname, getSecureFlag(protocol)))
 }
 
 func getSecureFlag(protocol gatewayapiv1.ProtocolType) string {

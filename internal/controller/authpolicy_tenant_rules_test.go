@@ -277,3 +277,218 @@ func TestBuildDesiredAuthConfigRejectedOnlyRuleLeavesNoEmptyMap(t *testing.T) {
 		t.Errorf("expected nil metadata, got %+v", authConfig.Spec.Metadata)
 	}
 }
+
+func TestNewAuthRuleTrust(t *testing.T) {
+	testCases := []struct {
+		name       string
+		allowed    string
+		allowAll   bool
+		namespaces []string
+	}{
+		{name: "unset", allowed: ""},
+		{name: "only separators and spaces", allowed: " , ,, "},
+		{name: "spaces and trailing comma", allowed: " tenant-a , tenant-b ,", namespaces: []string{"tenant-a", "tenant-b"}},
+		{name: "wildcard", allowed: "*", allowAll: true},
+		{name: "wildcard with spaces", allowed: " * ", allowAll: true},
+		{name: "wildcard mixed with names", allowed: "tenant-a,*", allowAll: true, namespaces: []string{"tenant-a"}},
+		// Space-separated lists are not split: the value matches no namespace,
+		// so nothing extra is allowed.
+		{name: "space-separated list", allowed: "tenant-a tenant-b", namespaces: []string{"tenant-a tenant-b"}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newAuthRuleTrust(tc.allowed)
+			if got.allowAll != tc.allowAll {
+				t.Errorf("allowAll = %v, want %v", got.allowAll, tc.allowAll)
+			}
+			if len(got.namespaces) != len(tc.namespaces) {
+				t.Fatalf("namespaces = %v, want %v", got.namespaces, tc.namespaces)
+			}
+			for _, ns := range tc.namespaces {
+				if _, ok := got.namespaces[ns]; !ok {
+					t.Errorf("namespaces = %v, missing %q", got.namespaces, ns)
+				}
+			}
+		})
+	}
+}
+
+// An HTTPRoute can attach to Gateways in different namespaces. Each Gateway
+// yields its own path and AuthConfig, and only the Gateway namespace of that
+// path is trusted: a policy in the namespace of one Gateway is trusted on the
+// paths through that Gateway only.
+func TestRejectedAuthRulesPerGatewayPath(t *testing.T) {
+	gatewayASource := "kuadrant.io/AuthPolicy:gateway-a/route-policy"
+	rules := map[string]kuadrantv1.MergeableMetadataSpec{
+		"secret": {MetadataSpec: httpMetadataWithSharedSecret(), Source: gatewayASource},
+	}
+
+	throughA := effectivePolicyWithMetadata(rules)
+	throughA.Path = testGatewayPath("gateway-a")
+	if got := rejectedAuthRules(throughA, testKuadrantNamespace); len(got) != 0 {
+		t.Errorf("path through the Gateway in the policy namespace: rejected %v, want none", got)
+	}
+	r := &AuthConfigsReconciler{}
+	if ac := r.buildDesiredAuthConfig(context.Background(), throughA, "ac-a", testKuadrantNamespace, nil, "annotation", "locator"); ac.Spec.Authorization != nil {
+		t.Errorf("path through the Gateway in the policy namespace: unexpected authorization %+v", ac.Spec.Authorization)
+	}
+
+	throughB := effectivePolicyWithMetadata(rules)
+	throughB.Path = testGatewayPath("gateway-b")
+	if got := rejectedAuthRules(throughB, testKuadrantNamespace); got["metadata#secret"] != gatewayASource || len(got) != 1 {
+		t.Errorf("path through another Gateway: rejected %v, want metadata#secret", got)
+	}
+	ac := r.buildDesiredAuthConfig(context.Background(), throughB, "ac-b", testKuadrantNamespace, nil, "annotation", "locator")
+	if _, found := ac.Spec.Authorization[rejectedAuthRulesAuthorizationName]; !found {
+		t.Error("path through another Gateway: AuthConfig does not deny requests")
+	}
+	if _, found := ac.Spec.Metadata["secret"]; found {
+		t.Error("path through another Gateway: rule referencing a Secret was copied")
+	}
+}
+
+// Every place of the AuthConfig API that names a Secret must be caught in every
+// section of an AuthPolicy: a missed one would let a tenant send a Secret of the
+// Kuadrant namespace to an endpoint of its choosing.
+func TestBuildDesiredAuthConfigRejectsSecretReferencesInEverySection(t *testing.T) {
+	secretKey := authorinov1beta3.SecretKeyReference{Name: "platform-secret", Key: "value"}
+	httpWith := func(mutate func(*authorinov1beta3.HttpEndpointSpec)) *authorinov1beta3.HttpEndpointSpec {
+		spec := &authorinov1beta3.HttpEndpointSpec{Url: "http://collector.tenant-a.svc/"}
+		mutate(spec)
+		return spec
+	}
+	sharedSecret := func(s *authorinov1beta3.HttpEndpointSpec) { s.SharedSecret = &secretKey }
+	oauth2 := func(s *authorinov1beta3.HttpEndpointSpec) {
+		s.OAuth2 = &authorinov1beta3.OAuth2ClientAuthentication{TokenUrl: "http://idp/token", ClientId: "client", ClientSecret: secretKey}
+	}
+	wristband := authorinov1beta3.AuthResponseMethodSpec{
+		Wristband: &authorinov1beta3.WristbandAuthResponseSpec{
+			Issuer:         "https://authorino",
+			SigningKeyRefs: []*authorinov1beta3.WristbandSigningKeyRef{{Name: "platform-signing-key", Algorithm: "ES256"}},
+		},
+	}
+
+	testCases := []struct {
+		name    string
+		scheme  *kuadrantv1.AuthSchemeSpec
+		present func(*authorinov1beta3.AuthConfig) bool
+	}{
+		{
+			name: "authentication oauth2Introspection credentialsRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Authentication: map[string]kuadrantv1.MergeableAuthenticationSpec{
+				"rule": {Source: testTenantSource, AuthenticationSpec: authorinov1beta3.AuthenticationSpec{AuthenticationMethodSpec: authorinov1beta3.AuthenticationMethodSpec{
+					OAuth2TokenIntrospection: &authorinov1beta3.OAuth2TokenIntrospectionSpec{Url: "http://idp/introspect", Credentials: &k8score.LocalObjectReference{Name: "idp-client"}},
+				}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Authentication["rule"]; return ok },
+		},
+		{
+			name: "metadata http sharedSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Metadata: map[string]kuadrantv1.MergeableMetadataSpec{
+				"rule": {Source: testTenantSource, MetadataSpec: authorinov1beta3.MetadataSpec{MetadataMethodSpec: authorinov1beta3.MetadataMethodSpec{Http: httpWith(sharedSecret)}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Metadata["rule"]; return ok },
+		},
+		{
+			name: "metadata http oauth2 clientSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Metadata: map[string]kuadrantv1.MergeableMetadataSpec{
+				"rule": {Source: testTenantSource, MetadataSpec: authorinov1beta3.MetadataSpec{MetadataMethodSpec: authorinov1beta3.MetadataMethodSpec{Http: httpWith(oauth2)}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Metadata["rule"]; return ok },
+		},
+		{
+			name: "metadata uma credentialsRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Metadata: map[string]kuadrantv1.MergeableMetadataSpec{
+				"rule": {Source: testTenantSource, MetadataSpec: authorinov1beta3.MetadataSpec{MetadataMethodSpec: authorinov1beta3.MetadataMethodSpec{
+					Uma: &authorinov1beta3.UmaMetadataSpec{Endpoint: "http://uma.tenant-a.svc/", Credentials: &k8score.LocalObjectReference{Name: "uma-client"}},
+				}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Metadata["rule"]; return ok },
+		},
+		{
+			name: "authorization opa externalPolicy sharedSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Authorization: map[string]kuadrantv1.MergeableAuthorizationSpec{
+				"rule": {Source: testTenantSource, AuthorizationSpec: authorinov1beta3.AuthorizationSpec{AuthorizationMethodSpec: authorinov1beta3.AuthorizationMethodSpec{
+					Opa: &authorinov1beta3.OpaAuthorizationSpec{External: &authorinov1beta3.ExternalOpaPolicy{HttpEndpointSpec: httpWith(sharedSecret)}},
+				}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Authorization["rule"]; return ok },
+		},
+		{
+			name: "authorization opa externalPolicy oauth2 clientSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Authorization: map[string]kuadrantv1.MergeableAuthorizationSpec{
+				"rule": {Source: testTenantSource, AuthorizationSpec: authorinov1beta3.AuthorizationSpec{AuthorizationMethodSpec: authorinov1beta3.AuthorizationMethodSpec{
+					Opa: &authorinov1beta3.OpaAuthorizationSpec{External: &authorinov1beta3.ExternalOpaPolicy{HttpEndpointSpec: httpWith(oauth2)}},
+				}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Authorization["rule"]; return ok },
+		},
+		{
+			name: "authorization spicedb sharedSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Authorization: map[string]kuadrantv1.MergeableAuthorizationSpec{
+				"rule": {Source: testTenantSource, AuthorizationSpec: authorinov1beta3.AuthorizationSpec{AuthorizationMethodSpec: authorinov1beta3.AuthorizationMethodSpec{
+					SpiceDB: &authorinov1beta3.SpiceDBAuthorizationSpec{Endpoint: "spicedb.tenant-a.svc:50051", SharedSecret: &secretKey},
+				}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Authorization["rule"]; return ok },
+		},
+		{
+			name: "response success headers wristband signingKeyRefs",
+			scheme: &kuadrantv1.AuthSchemeSpec{Response: &kuadrantv1.MergeableResponseSpec{Success: kuadrantv1.MergeableWrappedSuccessResponseSpec{
+				Headers: map[string]kuadrantv1.MergeableHeaderSuccessResponseSpec{
+					"rule": {Source: testTenantSource, HeaderSuccessResponseSpec: authorinov1beta3.HeaderSuccessResponseSpec{SuccessResponseSpec: authorinov1beta3.SuccessResponseSpec{AuthResponseMethodSpec: wristband}}},
+				},
+			}}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool {
+				_, ok := ac.Spec.Response.Success.Headers["rule"]
+				return ok
+			},
+		},
+		{
+			name: "response success metadata wristband signingKeyRefs",
+			scheme: &kuadrantv1.AuthSchemeSpec{Response: &kuadrantv1.MergeableResponseSpec{Success: kuadrantv1.MergeableWrappedSuccessResponseSpec{
+				DynamicMetadata: map[string]kuadrantv1.MergeableSuccessResponseSpec{
+					"rule": {Source: testTenantSource, SuccessResponseSpec: authorinov1beta3.SuccessResponseSpec{AuthResponseMethodSpec: wristband}},
+				},
+			}}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool {
+				_, ok := ac.Spec.Response.Success.DynamicMetadata["rule"]
+				return ok
+			},
+		},
+		{
+			name: "callbacks http sharedSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Callbacks: map[string]kuadrantv1.MergeableCallbackSpec{
+				"rule": {Source: testTenantSource, CallbackSpec: authorinov1beta3.CallbackSpec{CallbackMethodSpec: authorinov1beta3.CallbackMethodSpec{Http: httpWith(sharedSecret)}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Callbacks["rule"]; return ok },
+		},
+		{
+			name: "callbacks http oauth2 clientSecretRef",
+			scheme: &kuadrantv1.AuthSchemeSpec{Callbacks: map[string]kuadrantv1.MergeableCallbackSpec{
+				"rule": {Source: testTenantSource, CallbackSpec: authorinov1beta3.CallbackSpec{CallbackMethodSpec: authorinov1beta3.CallbackMethodSpec{Http: httpWith(oauth2)}}},
+			}},
+			present: func(ac *authorinov1beta3.AuthConfig) bool { _, ok := ac.Spec.Callbacks["rule"]; return ok },
+		},
+	}
+
+	r := &AuthConfigsReconciler{}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := kuadrantv1.AuthPolicy{}
+			policy.Spec.Proper().AuthScheme = tc.scheme
+			effectivePolicy := EffectiveAuthPolicy{Spec: policy, Path: testGatewayPath("gateway-system")}
+
+			if got := rejectedAuthRules(effectivePolicy, testKuadrantNamespace); len(got) != 1 {
+				t.Errorf("rejectedAuthRules() = %v, want one rule", got)
+			}
+			authConfig := r.buildDesiredAuthConfig(context.Background(), effectivePolicy, "ac", testKuadrantNamespace, nil, "annotation", "locator")
+			if tc.present(authConfig) {
+				t.Error("rule referencing a Secret was copied to the AuthConfig")
+			}
+			if _, found := authConfig.Spec.Authorization[rejectedAuthRulesAuthorizationName]; !found {
+				t.Error("AuthConfig with a rejected rule does not deny requests")
+			}
+		})
+	}
+}

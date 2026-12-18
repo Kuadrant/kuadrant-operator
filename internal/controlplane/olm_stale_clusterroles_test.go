@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func staleTestCRD(name string, labels map[string]string) *unstructured.Unstructured {
@@ -325,5 +326,116 @@ func TestCleanup_KeepsClusterRolesOfLiveOLMInstallInAnotherNamespace(t *testing.
 	}
 	if !clusterRoleExists(t, cleaner, role.GetName()) {
 		t.Fatal("ClusterRole of a live OLM install in another namespace was deleted")
+	}
+}
+
+// TestRemoveStaleOLMClusterRoles_ErrorsDoNotStopTheRest covers API errors such
+// as Forbidden, for example while the operator's RBAC is not yet updated: a
+// failure on one ClusterRole or CRD must not keep the others in place, and must
+// be reported.
+func TestRemoveStaleOLMClusterRoles_ErrorsDoNotStopTheRest(t *testing.T) {
+	authorinos := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
+	authconfigs := staleTestCRD("authconfigs.authorino.kuadrant.io", nil)
+	dnsrecords := staleTestCRD("dnsrecords.kuadrant.io", nil)
+
+	forbiddenGet := "authorinos.operator.authorino.kuadrant.io-v1beta1-admin"
+	forbiddenDelete := "authorinos.operator.authorino.kuadrant.io-v1beta1-edit"
+	removable := []string{
+		"authorinos.operator.authorino.kuadrant.io-v1beta1-view",
+		"dnsrecords.kuadrant.io-v1alpha1-admin",
+	}
+	// authconfigs' CRD cannot be read, so its role is kept.
+	behindForbiddenCRD := "authconfigs.authorino.kuadrant.io-v1beta3-admin"
+
+	objs := []runtime.Object{authorinos, authconfigs, dnsrecords,
+		olmClusterRole(forbiddenGet, authorinos),
+		olmClusterRole(forbiddenDelete, authorinos),
+		olmClusterRole(removable[0], authorinos),
+		olmClusterRole(removable[1], dnsrecords),
+		olmClusterRole(behindForbiddenCRD, authconfigs),
+	}
+	cleaner := newStaleRolesCleaner(objs...)
+	client := cleaner.client.(*dynamicfake.FakeDynamicClient)
+
+	forbidden := func(resource schema.GroupResource, name string) error {
+		return apierrors.NewForbidden(resource, name, fmt.Errorf("RBAC: access denied"))
+	}
+	client.PrependReactor("get", "clusterroles", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if name := action.(k8stesting.GetAction).GetName(); name == forbiddenGet {
+			return true, nil, forbidden(clusterRoleGVR.GroupResource(), name)
+		}
+		return false, nil, nil
+	})
+	client.PrependReactor("delete", "clusterroles", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if name := action.(k8stesting.DeleteAction).GetName(); name == forbiddenDelete {
+			return true, nil, forbidden(clusterRoleGVR.GroupResource(), name)
+		}
+		return false, nil, nil
+	})
+
+	// The snapshot runs before the failure starts, as in Cleanup.
+	olmManaged, err := cleaner.olmManagedStaleRoleCRDs(context.Background())
+	if err != nil {
+		t.Fatalf("olmManagedStaleRoleCRDs: %v", err)
+	}
+	client.PrependReactor("get", "customresourcedefinitions", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if name := action.(k8stesting.GetAction).GetName(); name == authconfigs.GetName() {
+			return true, nil, forbidden(crdGVR.GroupResource(), name)
+		}
+		return false, nil, nil
+	})
+
+	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background(), olmManaged, nil)
+
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !apierrors.IsForbidden(err) {
+		t.Errorf("error %v does not wrap the Forbidden error", err)
+	}
+	for _, name := range []string{forbiddenGet, forbiddenDelete, authconfigs.GetName()} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not mention %s", err, name)
+		}
+	}
+	slices.Sort(deleted)
+	if !slices.Equal(deleted, removable) {
+		t.Errorf("deleted = %v, want %v", deleted, removable)
+	}
+	for _, name := range removable {
+		if clusterRoleExists(t, cleaner, name) {
+			t.Errorf("stale ClusterRole %s still exists", name)
+		}
+	}
+	for _, name := range []string{forbiddenDelete, behindForbiddenCRD} {
+		if !clusterRoleExists(t, cleaner, name) {
+			t.Errorf("ClusterRole %s should have been kept", name)
+		}
+	}
+}
+
+// TestCleanup_ReportsStaleOLMClusterRoleErrors checks that a failure to remove
+// the ClusterRoles surfaces as a partial cleanup, not a crash or a silent pass.
+func TestCleanup_ReportsStaleOLMClusterRoleErrors(t *testing.T) {
+	authorinos := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
+	role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-admin", authorinos)
+	client := cleanupTestClient(authorinos, role)
+	client.PrependReactor("delete", "clusterroles", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(clusterRoleGVR.GroupResource(), action.(k8stesting.DeleteAction).GetName(), fmt.Errorf("RBAC: access denied"))
+	})
+	cleaner := &OLMCleaner{
+		client:    client,
+		namespace: "kuadrant-system",
+		logger:    logr.Discard(),
+		discovery: &fakeOLMDiscovery{FakeDiscovery: &fake.FakeDiscovery{}, resources: []*metav1.APIResourceList{{GroupVersion: "apps/v1"}}},
+	}
+
+	result := cleaner.Cleanup(context.Background())
+
+	if !strings.Contains(result.Error, "partial cleanup") || !strings.Contains(result.Error, "stale OLM ClusterRoles") || !strings.Contains(result.Error, role.GetName()) {
+		t.Errorf("Cleanup error = %q, want a partial cleanup naming the ClusterRole", result.Error)
+	}
+	if !clusterRoleExists(t, cleaner, role.GetName()) {
+		t.Error("ClusterRole was deleted despite the error")
 	}
 }

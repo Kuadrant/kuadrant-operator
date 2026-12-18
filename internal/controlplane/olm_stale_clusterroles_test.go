@@ -313,8 +313,19 @@ func TestCleanup_KeepsClusterRolesOfLiveOLMInstallInAnotherNamespace(t *testing.
 		"kind":       "ClusterServiceVersion",
 		"metadata":   map[string]interface{}{"name": "authorino-operator.v0.25.6", "namespace": "other-ns"},
 	}}
+	// OLM copies a CSV installed for all namespaces into each of them, with
+	// the same name. Deleting the copy does not retire the package.
+	copiedCSV := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "operators.coreos.com/v1alpha1",
+		"kind":       "ClusterServiceVersion",
+		"metadata": map[string]interface{}{
+			"name":      "authorino-operator.v0.25.6",
+			"namespace": "kuadrant-system",
+			"labels":    map[string]interface{}{olmCopiedCSVLabel: "other-ns"},
+		},
+	}}
 	cleaner := &OLMCleaner{
-		client:    cleanupTestClient(authorinos, role, csv),
+		client:    cleanupTestClient(authorinos, role, csv, copiedCSV),
 		namespace: "kuadrant-system",
 		logger:    logr.Discard(),
 		discovery: &fakeOLMDiscovery{FakeDiscovery: &fake.FakeDiscovery{}, resources: []*metav1.APIResourceList{{GroupVersion: "operators.coreos.com/v1alpha1"}}},
@@ -326,6 +337,9 @@ func TestCleanup_KeepsClusterRolesOfLiveOLMInstallInAnotherNamespace(t *testing.
 	}
 	if !clusterRoleExists(t, cleaner, role.GetName()) {
 		t.Fatal("ClusterRole of a live OLM install in another namespace was deleted")
+	}
+	if _, err := cleaner.client.Resource(csvGVR).Namespace("kuadrant-system").Get(context.Background(), copiedCSV.GetName(), metav1.GetOptions{}); err != nil {
+		t.Errorf("copied CSV was deleted: %v", err)
 	}
 }
 

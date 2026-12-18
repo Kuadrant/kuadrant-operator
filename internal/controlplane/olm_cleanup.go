@@ -566,9 +566,14 @@ func (c *OLMCleaner) deleteSubscriptionForPackage(ctx context.Context, namespace
 	return "", nil
 }
 
+// olmCopiedCSVLabel marks the copies OLM makes of a CSV installed for several
+// namespaces in each target namespace. Deleting a copy does not uninstall the
+// operator: OLM recreates it from the original CSV in its own namespace.
+const olmCopiedCSVLabel = "olm.copiedFrom"
+
 // deleteCSVForPackage deletes the ClusterServiceVersion for the given OLM
-// package in namespace, if one exists. Returns the deleted CSV's name, or ""
-// if none was found.
+// package in namespace, if one exists. Copies of a CSV installed in another
+// namespace are skipped. Returns the deleted CSV's name, or "" if none was found.
 func (c *OLMCleaner) deleteCSVForPackage(ctx context.Context, namespace, pkg string) (string, error) {
 	csvs, err := c.client.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -578,6 +583,10 @@ func (c *OLMCleaner) deleteCSVForPackage(ctx context.Context, namespace, pkg str
 	for i := range csvs.Items {
 		name := csvs.Items[i].GetName()
 		if !isCSVForPackage(name, pkg) {
+			continue
+		}
+		if from, copied := csvs.Items[i].GetLabels()[olmCopiedCSVLabel]; copied {
+			c.logger.V(1).Info("skipping copied OLM CSV", "name", name, "copiedFrom", from)
 			continue
 		}
 		c.logger.Info("deleting OLM CSV", "name", name)

@@ -41,6 +41,21 @@ sail-install: helm
 		--timeout=300s \
 		https://github.com/istio-ecosystem/sail-operator/releases/download/$(SAIL_VERSION)/sail-operator-$(SAIL_VERSION).tgz
 	kubectl apply -f $(ISTIO_INSTALL_DIR)/sail/istio.yaml
+	$(MAKE) istio-wait-ready
+
+# Waits until istiod is running and has created the "istio" GatewayClass, so
+# that Gateways and tests can use it straight away. The GatewayClass is created
+# by istiod after it starts, so its existence is polled: `kubectl wait
+# --for=create` needs kubectl v1.31+, newer than the one used in CI.
+.PHONY: istio-wait-ready
+istio-wait-ready:
+	kubectl wait --timeout=300s istio/default --for=condition=Ready
+	@for i in $$(seq 1 60); do \
+		kubectl get gatewayclass istio >/dev/null 2>&1 && exit 0; \
+		sleep 2; \
+	done; \
+	echo "timed out waiting for the istio GatewayClass"; exit 1
+	kubectl wait --timeout=120s gatewayclass/istio --for=condition=Accepted
 
 .PHONY: sail-uninstall
 sail-uninstall: helm

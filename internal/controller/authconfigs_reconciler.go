@@ -294,25 +294,31 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 		return authConfig
 	}
 
+	rules := newAuthRuleFilter(namespace)
+
 	// authentication
 	if authentication := authScheme.Authentication; authentication != nil {
-		authConfig.Spec.Authentication = lo.MapValues(authentication, func(v kuadrantv1.MergeableAuthenticationSpec, _ string) authorinov1beta3.AuthenticationSpec {
-			return v.AuthenticationSpec
-		})
+		authConfig.Spec.Authentication = filterAuthRules(rules, "authentication", authentication,
+			func(v kuadrantv1.MergeableAuthenticationSpec) string { return v.Source },
+			func(v kuadrantv1.MergeableAuthenticationSpec) authorinov1beta3.AuthenticationSpec {
+				return v.AuthenticationSpec
+			})
 	}
 
 	// metadata
 	if metadata := authScheme.Metadata; metadata != nil {
-		authConfig.Spec.Metadata = lo.MapValues(metadata, func(v kuadrantv1.MergeableMetadataSpec, _ string) authorinov1beta3.MetadataSpec {
-			return v.MetadataSpec
-		})
+		authConfig.Spec.Metadata = filterAuthRules(rules, "metadata", metadata,
+			func(v kuadrantv1.MergeableMetadataSpec) string { return v.Source },
+			func(v kuadrantv1.MergeableMetadataSpec) authorinov1beta3.MetadataSpec { return v.MetadataSpec })
 	}
 
 	// authorization
 	if authorization := authScheme.Authorization; authorization != nil {
-		authConfig.Spec.Authorization = lo.MapValues(authorization, func(v kuadrantv1.MergeableAuthorizationSpec, _ string) authorinov1beta3.AuthorizationSpec {
-			return v.AuthorizationSpec
-		})
+		authConfig.Spec.Authorization = filterAuthRules(rules, "authorization", authorization,
+			func(v kuadrantv1.MergeableAuthorizationSpec) string { return v.Source },
+			func(v kuadrantv1.MergeableAuthorizationSpec) authorinov1beta3.AuthorizationSpec {
+				return v.AuthorizationSpec
+			})
 	}
 
 	// response
@@ -331,21 +337,37 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 			Unauthenticated: unauthenticated,
 			Unauthorized:    unauthorized,
 			Success: authorinov1beta3.WrappedSuccessResponseSpec{
-				Headers: authorinoSpecsFromConfigs(response.Success.Headers, func(config kuadrantv1.MergeableHeaderSuccessResponseSpec) authorinov1beta3.HeaderSuccessResponseSpec {
-					return authorinov1beta3.HeaderSuccessResponseSpec{SuccessResponseSpec: config.SuccessResponseSpec}
-				}),
-				DynamicMetadata: authorinoSpecsFromConfigs(response.Success.DynamicMetadata, func(config kuadrantv1.MergeableSuccessResponseSpec) authorinov1beta3.SuccessResponseSpec {
-					return config.SuccessResponseSpec
-				}),
+				Headers: filterAuthRules(rules, "response.success.headers", response.Success.Headers,
+					func(v kuadrantv1.MergeableHeaderSuccessResponseSpec) string { return v.Source },
+					func(v kuadrantv1.MergeableHeaderSuccessResponseSpec) authorinov1beta3.HeaderSuccessResponseSpec {
+						return authorinov1beta3.HeaderSuccessResponseSpec{SuccessResponseSpec: v.SuccessResponseSpec}
+					}),
+				DynamicMetadata: filterAuthRules(rules, "response.success.metadata", response.Success.DynamicMetadata,
+					func(v kuadrantv1.MergeableSuccessResponseSpec) string { return v.Source },
+					func(v kuadrantv1.MergeableSuccessResponseSpec) authorinov1beta3.SuccessResponseSpec {
+						return v.SuccessResponseSpec
+					}),
 			},
 		}
 	}
 
 	// callbacks
 	if callbacks := authScheme.Callbacks; callbacks != nil {
-		authConfig.Spec.Callbacks = lo.MapValues(callbacks, func(v kuadrantv1.MergeableCallbackSpec, _ string) authorinov1beta3.CallbackSpec {
-			return v.CallbackSpec
-		})
+		authConfig.Spec.Callbacks = filterAuthRules(rules, "callbacks", callbacks,
+			func(v kuadrantv1.MergeableCallbackSpec) string { return v.Source },
+			func(v kuadrantv1.MergeableCallbackSpec) authorinov1beta3.CallbackSpec { return v.CallbackSpec })
+	}
+
+	if len(rules.rejected) > 0 {
+		logger := controller.LoggerFromContext(ctx).WithName("AuthConfigsReconciler")
+		for _, rule := range rules.rejected {
+			logger.Info("auth rule references a Secret and its AuthPolicy is outside the Kuadrant namespace; denying all requests to the route rule",
+				"authConfig", name, "section", rule.section, "rule", rule.name, "policy", rule.source, "allowedNamespacesEnvVar", EnvAuthPolicySecretRefNamespaces)
+		}
+		if authConfig.Spec.Authorization == nil {
+			authConfig.Spec.Authorization = map[string]authorinov1beta3.AuthorizationSpec{}
+		}
+		authConfig.Spec.Authorization[rejectedAuthRulesAuthorizationName] = denyAllAuthorization()
 	}
 
 	if err := extensionmanager.ApplyAuthConfigMutators(authConfig, effectivePolicy.Path); err != nil {
@@ -355,20 +377,6 @@ func (r *AuthConfigsReconciler) buildDesiredAuthConfig(ctx context.Context, effe
 	}
 
 	return authConfig
-}
-
-func authorinoSpecsFromConfigs[T, U any](configs map[string]U, extractAuthorinoSpec func(U) T) map[string]T {
-	specs := make(map[string]T, len(configs))
-	for name, config := range configs {
-		authorinoConfig := extractAuthorinoSpec(config)
-		specs[name] = authorinoConfig
-	}
-
-	if len(specs) == 0 {
-		return nil
-	}
-
-	return specs
 }
 
 func equalAuthConfigs(existing, desired *authorinov1beta3.AuthConfig) bool {

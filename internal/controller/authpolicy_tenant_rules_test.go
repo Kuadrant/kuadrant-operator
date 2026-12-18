@@ -4,6 +4,8 @@ package controllers
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/kuadrant/policy-machinery/machinery"
 	k8score "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	gatewayapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	kuadrantv1 "github.com/kuadrant/kuadrant-operator/api/v1"
@@ -115,6 +118,54 @@ func TestReferencesSecret(t *testing.T) {
 			want: true,
 		},
 		{
+			// A label key is not a Secret reference, whatever its name.
+			name: "api key selector with a label named like a Secret reference",
+			spec: authorinov1beta3.AuthenticationSpec{
+				AuthenticationMethodSpec: authorinov1beta3.AuthenticationMethodSpec{
+					ApiKey: &authorinov1beta3.ApiKeyAuthenticationSpec{
+						Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"credentialsRef": "x", "sharedSecretRef": "y"}},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "static JSON value with keys named like Secret references",
+			spec: authorinov1beta3.SuccessResponseSpec{
+				AuthResponseMethodSpec: authorinov1beta3.AuthResponseMethodSpec{
+					Plain: &authorinov1beta3.PlainAuthResponseSpec{
+						Value: k8sruntime.RawExtension{Raw: []byte(`{"sharedSecretRef":{"name":"platform-secret","key":"value"}}`)},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "JSON response property named like a Secret reference",
+			spec: authorinov1beta3.SuccessResponseSpec{
+				AuthResponseMethodSpec: authorinov1beta3.AuthResponseMethodSpec{
+					Json: &authorinov1beta3.JsonAuthResponseSpec{
+						Properties: authorinov1beta3.NamedValuesOrSelectors{
+							"signingKeyRefs": {Selector: "auth.identity.sub"},
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "http metadata with oauth2 clientSecretRef",
+			spec: authorinov1beta3.MetadataSpec{
+				MetadataMethodSpec: authorinov1beta3.MetadataMethodSpec{
+					Http: &authorinov1beta3.HttpEndpointSpec{
+						Url:    "http://collector.tenant-a.svc/",
+						OAuth2: &authorinov1beta3.OAuth2ClientAuthentication{TokenUrl: "http://idp/token", ClientId: "c", ClientSecret: authorinov1beta3.SecretKeyReference{Name: "s", Key: "k"}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
 			name: "callback without secret",
 			spec: authorinov1beta3.CallbackSpec{
 				CallbackMethodSpec: authorinov1beta3.CallbackMethodSpec{
@@ -187,6 +238,67 @@ func TestRejectedAuthRules(t *testing.T) {
 	want := map[string]string{"metadata#leak": testTenantSource}
 	if len(got) != len(want) || got["metadata#leak"] != testTenantSource {
 		t.Errorf("rejectedAuthRules() = %v, want %v", got, want)
+	}
+}
+
+// TestSecretReferenceTypesCoverAuthorinoAPI fails when Authorino's AuthConfig
+// API gains a field that looks like a Secret reference but is not of one of the
+// secretReferenceTypes, so that it is not missed after a dependency update.
+func TestSecretReferenceTypesCoverAuthorinoAPI(t *testing.T) {
+	seen := map[reflect.Type]bool{}
+	var walk func(typ reflect.Type, path string)
+	walk = func(typ reflect.Type, path string) {
+		for typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array || typ.Kind() == reflect.Map {
+			typ = typ.Elem()
+		}
+		if typ.Kind() != reflect.Struct || seen[typ] {
+			return
+		}
+		seen[typ] = true
+		for i := range typ.NumField() {
+			field := typ.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			name := strings.Split(field.Tag.Get("json"), ",")[0]
+			if name == "" {
+				name = field.Name
+			}
+			elem := field.Type
+			for elem.Kind() == reflect.Pointer || elem.Kind() == reflect.Slice {
+				elem = elem.Elem()
+			}
+			lower := strings.ToLower(name)
+			// Embedded structs are walked below; patternRef names a pattern of the AuthConfig.
+			if !field.Anonymous && lower != "patternref" && (strings.Contains(lower, "secret") || strings.HasSuffix(lower, "ref") || strings.HasSuffix(lower, "refs")) {
+				if _, ok := secretReferenceTypes[elem]; !ok {
+					t.Errorf("%s.%s (%s) looks like a Secret reference but its type is not in secretReferenceTypes", path, name, elem)
+				}
+			}
+			walk(field.Type, path+"."+name)
+		}
+	}
+	walk(reflect.TypeFor[authorinov1beta3.AuthConfigSpec](), "spec")
+
+	// The walk must reach every Secret reference type.
+	for typ := range secretReferenceTypes {
+		if !seen[typ] {
+			t.Errorf("%s is not used by the AuthConfig API", typ)
+		}
+	}
+}
+
+func TestErrSecretReferencesNotAllowedBoundsTheMessage(t *testing.T) {
+	rules := make([]string, 1000)
+	for i := range rules {
+		rules[i] = fmt.Sprintf("metadata.a-fairly-long-rule-name-number-%04d", i)
+	}
+	msg := errSecretReferencesNotAllowed{rules: rules}.Error()
+	if len(msg) > 32768 {
+		t.Errorf("message is %d characters, above the condition message limit", len(msg))
+	}
+	if !strings.Contains(msg, rules[0]) || !strings.Contains(msg, "and 980 more") {
+		t.Errorf("message does not list the first rules and the omitted count: %s", msg)
 	}
 }
 

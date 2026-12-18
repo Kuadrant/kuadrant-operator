@@ -1,14 +1,15 @@
 package controllers
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
 	"github.com/kuadrant/policy-machinery/machinery"
+	k8score "k8s.io/api/core/v1"
 	gatewayapiv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
 	"github.com/kuadrant/kuadrant-operator/internal/policymachinery"
@@ -45,13 +46,16 @@ const (
 	rejectedAuthRulesAuthorizationName = "kuadrant-rejected-auth-rules"
 )
 
-// secretReferenceKeys are the JSON keys of Authorino's AuthConfig API that name a
-// Secret, resolved in the namespace of the AuthConfig.
-var secretReferenceKeys = map[string]struct{}{
-	"sharedSecretRef": {},
-	"credentialsRef":  {},
-	"clientSecretRef": {},
-	"signingKeyRefs":  {},
+// secretReferenceTypes are the types of Authorino's AuthConfig API that name a
+// Secret, resolved in the namespace of the AuthConfig: sharedSecretRef and
+// clientSecretRef (SecretKeyReference), credentialsRef (LocalObjectReference)
+// and wristband signingKeyRefs (WristbandSigningKeyRef). Matching by type
+// rather than by JSON key leaves label selectors, static JSON values and
+// user-named properties alone, whatever their keys are.
+var secretReferenceTypes = map[reflect.Type]struct{}{
+	reflect.TypeFor[authorinov1beta3.SecretKeyReference]():     {},
+	reflect.TypeFor[k8score.LocalObjectReference]():            {},
+	reflect.TypeFor[authorinov1beta3.WristbandSigningKeyRef](): {},
 }
 
 // authRuleFilter decides which rules of an effective AuthPolicy are copied to
@@ -146,10 +150,18 @@ type errSecretReferencesNotAllowed struct {
 	rules []string
 }
 
+// maxListedRejectedRules bounds the rules named in the condition message, which
+// the AuthPolicy CRD limits to 32768 characters.
+const maxListedRejectedRules = 20
+
 func (e errSecretReferencesNotAllowed) Error() string {
+	rules := strings.Join(e.rules, ", ")
+	if len(e.rules) > maxListedRejectedRules {
+		rules = fmt.Sprintf("%s and %d more", strings.Join(e.rules[:maxListedRejectedRules], ", "), len(e.rules)-maxListedRejectedRules)
+	}
 	return fmt.Sprintf("rules %s reference Secrets, which is only allowed for AuthPolicies in the Kuadrant namespace, "+
 		"in the namespace of the Gateway, or in a namespace listed in %s; all requests to the affected routes are denied",
-		strings.Join(e.rules, ", "), EnvAuthPolicySecretRefNamespaces)
+		rules, EnvAuthPolicySecretRefNamespaces)
 }
 
 func (e errSecretReferencesNotAllowed) Reason() gatewayapiv1alpha2.PolicyConditionReason {
@@ -180,46 +192,39 @@ func newAuthRuleTrust(allowed string) authRuleTrust {
 }
 
 // referencesSecret reports whether an AuthConfig rule references a Secret by
-// name. Rules that cannot be inspected are treated as referencing one.
+// name, that is, holds a non-zero value of one of the secretReferenceTypes.
 func referencesSecret(spec any) bool {
-	raw, err := json.Marshal(spec)
-	if err != nil {
-		return true
-	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return true
-	}
-	return containsSecretReference(value)
+	return containsSecretReference(reflect.ValueOf(spec))
 }
 
-func containsSecretReference(value any) bool {
-	switch v := value.(type) {
-	case map[string]any:
-		for key, field := range v {
-			if _, ok := secretReferenceKeys[key]; ok && !isEmptyJSONValue(field) {
-				return true
-			}
-			if containsSecretReference(field) {
+func containsSecretReference(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && containsSecretReference(v.Elem())
+	case reflect.Struct:
+		if _, ok := secretReferenceTypes[v.Type()]; ok {
+			return !v.IsZero()
+		}
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() && containsSecretReference(v.Field(i)) {
 				return true
 			}
 		}
-	case []any:
-		for _, item := range v {
-			if containsSecretReference(item) {
+	case reflect.Slice, reflect.Array:
+		if v.Type().Elem().Kind() == reflect.Uint8 {
+			return false // raw JSON or bytes
+		}
+		for i := range v.Len() {
+			if containsSecretReference(v.Index(i)) {
 				return true
 			}
 		}
-	}
-	return false
-}
-
-func isEmptyJSONValue(value any) bool {
-	switch v := value.(type) {
-	case nil:
-		return true
-	case []any:
-		return len(v) == 0
+	case reflect.Map:
+		for iter := v.MapRange(); iter.Next(); {
+			if containsSecretReference(iter.Value()) {
+				return true
+			}
+		}
 	}
 	return false
 }

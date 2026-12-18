@@ -140,6 +140,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WatchesMetadata(&apiextv1.CustomResourceDefinition{},
 			handler.EnqueueRequestsFromMapFunc(r.mapToControlPlane),
 			builder.WithPredicates(r.childCRDPredicate())).
+		// Components may be configured with the trusted Kuadrant namespace
+		// (see Component.TrustedNamespaceEnvVar), recorded in this ConfigMap.
+		Watches(&corev1.ConfigMap{},
+			handler.EnqueueRequestsFromMapFunc(r.mapToControlPlane),
+			builder.WithPredicates(r.trustedNamespaceConfigMapPredicate())).
 		Named("kuadrant-control-plane").
 		Complete(r)
 }
@@ -159,6 +164,13 @@ func (r *Reconciler) childCRDPredicate() predicate.Predicate {
 			}
 		}
 		return false
+	})
+}
+
+func (r *Reconciler) trustedNamespaceConfigMapPredicate() predicate.Predicate {
+	namespace := r.deployer.Namespace()
+	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
+		return obj.GetNamespace() == namespace && obj.GetName() == TrustedKuadrantNamespaceConfigMapName
 	})
 }
 

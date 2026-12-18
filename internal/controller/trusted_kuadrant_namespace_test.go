@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
+	"github.com/kuadrant/kuadrant-operator/internal/controlplane"
 	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 )
 
@@ -73,7 +74,7 @@ func newTestKuadrantTopology(t *testing.T, kuadrants ...*kuadrantv1beta1.Kuadran
 
 func recordedTrustedNamespace(t *testing.T, client *dynamicfake.FakeDynamicClient) (string, bool) {
 	t.Helper()
-	ns, found, err := readTrustedKuadrantNamespace(context.Background(), client, testOperatorNamespace)
+	ns, found, err := controlplane.ReadTrustedKuadrantNamespace(context.Background(), client, testOperatorNamespace)
 	if err != nil {
 		t.Fatalf("failed to read the trusted namespace ConfigMap: %v", err)
 	}
@@ -580,7 +581,7 @@ func TestTrustedKuadrantNamespacePinnerRestoresDeletedConfigMap(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ConfigMap not recreated: %v", err)
 		}
-		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "kuadrant-system" {
+		if ns := controlplane.TrustedKuadrantNamespaceFromConfigMap(obj); ns != "kuadrant-system" {
 			t.Errorf("recreated with %q, want %q", ns, "kuadrant-system")
 		}
 		if obj.GetLabels()[kuadrant.TopologyLabel] != "true" {
@@ -622,7 +623,7 @@ func TestTrustedKuadrantNamespacePinnerRestoresDeletedConfigMap(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "edited" {
+		if ns := controlplane.TrustedKuadrantNamespaceFromConfigMap(obj); ns != "edited" {
 			t.Errorf("ConfigMap data changed to %q", ns)
 		}
 		if obj.GetLabels()[kuadrant.TopologyLabel] != "true" {

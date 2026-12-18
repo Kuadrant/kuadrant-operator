@@ -13,6 +13,8 @@ If the trusted namespace has no `Kuadrant` CR, the operator uses none: `Kuadrant
 
 To move Kuadrant to another namespace, set `KUADRANT_NAMESPACE` (with OLM, in the Subscription's `spec.config.env`), or edit the ConfigMap and restart the operator. If the ConfigMap is deleted while the operator runs, the operator recreates it with the namespace in use.
 
+Once the trusted namespace is known, the operator also sets `CLUSTER_WIDE_NAMESPACES` to it on the authorino-operator Deployment that it deploys. authorino-operator then honours `spec.clusterWide: true` only for `Authorino` CRs in that namespace and in its own namespace. A cluster-wide `Authorino` CR anywhere else gets no cluster-wide permissions, is not reconciled further, and reports `Ready=False` with reason `ClusterWideNotPermitted`. authorino-operator versions without this setting ignore the variable. authorino-operator follows an edit of the ConfigMap straight away, while the operator only reads it at start-up, so restart the operator right after editing it.
+
 ## kuadrant
 
 | **Field** | **Type**                          | **Required** | **Description**                      |

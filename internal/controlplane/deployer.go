@@ -52,6 +52,10 @@ type Component struct {
 	// configurability for it, prefer ChartValueOverrides instead (see
 	// mcp-gateway's broker image for that pattern).
 	RelatedImageEnvVars []string
+	// TrustedNamespaceEnvVar, if set, names an env var in containers[0] of
+	// DeploymentName that is set post-render to the namespace whose Kuadrant
+	// CR the operator honours. It is left unset until that namespace is known.
+	TrustedNamespaceEnvVar string
 }
 
 type Deployer struct {
@@ -116,6 +120,10 @@ func allComponents() []Component {
 			DeploymentName:      "authorino-operator",
 			CRDNames:            []string{"authconfigs.authorino.kuadrant.io", "authorinos.operator.authorino.kuadrant.io"},
 			RelatedImageEnvVars: []string{"RELATED_IMAGE_AUTHORINO"},
+			// The Authorino CR is created, with spec.clusterWide: true, in the
+			// namespace of the trusted Kuadrant CR. Restrict cluster-wide
+			// Authorino instances to that namespace and the operator's own.
+			TrustedNamespaceEnvVar: authorinoClusterWideNamespacesEnvVar,
 		},
 		{
 			Name:                "limitador-operator",
@@ -264,6 +272,10 @@ func (d *Deployer) DeployComponent(ctx context.Context, component Component, own
 		if err := PatchContainerEnvVars(rendered.Resources, component.DeploymentName, envVars); err != nil {
 			return fmt.Errorf("patching related image env vars for %s: %w", component.Name, err)
 		}
+	}
+
+	if err := d.patchTrustedNamespace(ctx, component, rendered.Resources); err != nil {
+		return err
 	}
 
 	d.deployedImages[component.Name] = extractDeploymentImages(rendered.Resources)

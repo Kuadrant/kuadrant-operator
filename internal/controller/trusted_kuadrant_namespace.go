@@ -3,9 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
-	"os"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -23,6 +21,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	kuadrantv1beta1 "github.com/kuadrant/kuadrant-operator/api/v1beta1"
+	"github.com/kuadrant/kuadrant-operator/internal/controlplane"
 	"github.com/kuadrant/kuadrant-operator/internal/kuadrant"
 )
 
@@ -45,14 +44,14 @@ import (
 
 const (
 	// EnvKuadrantNamespace pins the namespace whose Kuadrant CR the operator honours.
-	EnvKuadrantNamespace = "KUADRANT_NAMESPACE"
+	EnvKuadrantNamespace = controlplane.EnvKuadrantNamespace
 
 	// TrustedKuadrantNamespaceConfigMapName is the ConfigMap, in the operator
 	// namespace, that records the trusted namespace when EnvKuadrantNamespace is unset.
-	TrustedKuadrantNamespaceConfigMapName = "kuadrant-trusted-namespace"
+	TrustedKuadrantNamespaceConfigMapName = controlplane.TrustedKuadrantNamespaceConfigMapName
 
 	// trustedKuadrantNamespaceConfigMapKey is the ConfigMap data key holding the namespace.
-	trustedKuadrantNamespaceConfigMapKey = "namespace"
+	trustedKuadrantNamespaceConfigMapKey = controlplane.TrustedKuadrantNamespaceConfigMapKey
 )
 
 // pinnedKuadrantNamespace holds the pinned namespace. nil means nothing is
@@ -104,14 +103,14 @@ func isTrustedKuadrant(namespace string) bool {
 // before any reconciliation runs. It never fails because no Kuadrant CR exists
 // yet: the namespace is then pinned when the first one appears.
 func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace string, logger logr.Logger) error {
-	if ns := strings.TrimSpace(os.Getenv(EnvKuadrantNamespace)); ns != "" {
+	if ns := controlplane.ConfiguredTrustedKuadrantNamespace(); ns != "" {
 		setTrustedKuadrantNamespace(ns, true)
 		pinnedKuadrantNamespaceFromEnv.Store(true)
 		logger.Info("honouring Kuadrant CRs only in the configured namespace", "namespace", ns, "source", EnvKuadrantNamespace)
 		return nil
 	}
 
-	ns, found, err := readTrustedKuadrantNamespace(ctx, client, operatorNamespace)
+	ns, found, err := controlplane.ReadTrustedKuadrantNamespace(ctx, client, operatorNamespace)
 	if err != nil {
 		return err
 	}
@@ -342,7 +341,7 @@ func fillTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface,
 		if err != nil {
 			return err
 		}
-		if ns := trustedKuadrantNamespaceFromConfigMap(obj); ns != "" {
+		if ns := controlplane.TrustedKuadrantNamespaceFromConfigMap(obj); ns != "" {
 			recorded = ns
 			return nil
 		}
@@ -359,24 +358,4 @@ func fillTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface,
 		return "", fmt.Errorf("failed to record the trusted Kuadrant namespace in ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
 	}
 	return recorded, nil
-}
-
-// readTrustedKuadrantNamespace returns the namespace recorded in the ConfigMap.
-// found is false if the ConfigMap does not exist or holds no namespace (the
-// entry is missing or empty), in which case a namespace is recorded again.
-func readTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace string) (string, bool, error) {
-	obj, err := client.Resource(controller.ConfigMapsResource).Namespace(operatorNamespace).Get(ctx, TrustedKuadrantNamespaceConfigMapName, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("failed to read ConfigMap %s/%s: %w", operatorNamespace, TrustedKuadrantNamespaceConfigMapName, err)
-	}
-	ns := trustedKuadrantNamespaceFromConfigMap(obj)
-	return ns, ns != "", nil
-}
-
-func trustedKuadrantNamespaceFromConfigMap(obj *unstructured.Unstructured) string {
-	ns, _, _ := unstructured.NestedString(obj.Object, "data", trustedKuadrantNamespaceConfigMapKey)
-	return strings.TrimSpace(ns)
 }

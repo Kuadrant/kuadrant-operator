@@ -150,6 +150,46 @@ func TestGetManagerPortValue(t *testing.T) {
 	})
 }
 
+func TestGetManagerPortValueMCPGateway(t *testing.T) {
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: mcpGatewayDeployment},
+		Spec: appsv1.DeploymentSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: mcpGatewayContainer,
+							Ports: []corev1.ContainerPort{
+								{Name: "metrics", ContainerPort: 8082},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	port, err := getManagerPortValue("metrics", deployment)
+	assert.NilError(t, err)
+	assert.Equal(t, port, 8082)
+}
+
+func TestLinkSubDeploymentsIncludesMCPGateway(t *testing.T) {
+	root := makeDeployment(kuadrantOperatorDeployment, "kuadrant-system", map[string]string{"app": "kuadrant"}, nil)
+	mcp := makeDeployment(mcpGatewayDeployment, "kuadrant-system", nil, nil)
+	otherNS := makeDeployment(mcpGatewayDeployment, "other", nil, nil)
+	otherNS.UID = types.UID("other-ns-uid")
+
+	topology := makeTopologyWithDeployments([]*appsv1.Deployment{root, mcp, otherNS}, nil)
+
+	children := topology.All().Children(&controller.RuntimeObject{Object: root})
+	var found []string
+	for _, child := range children {
+		found = append(found, child.GetNamespace()+"/"+child.GetName())
+	}
+	assert.DeepEqual(t, found, []string{"kuadrant-system/" + mcpGatewayDeployment})
+}
+
 func makeDeployment(name, namespace string, labels map[string]string, ports []corev1.ContainerPort) *appsv1.Deployment {
 	return &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{
@@ -402,6 +442,24 @@ func TestProcessDeployment(t *testing.T) {
 		assert.NilError(t, err)
 		assert.Assert(t, resp.Policy != nil)
 		assert.Equal(t, resp.Policy.GetName(), limitadorOperatorDeployment)
+	})
+
+	t.Run("mcp-gateway controller deployment", func(t *testing.T) {
+		deployment := makeDeployment(mcpGatewayDeployment, "kuadrant-system",
+			map[string]string{"app.kubernetes.io/name": "mcp-gateway-controller"},
+			[]corev1.ContainerPort{
+				{Name: "health", ContainerPort: 8081},
+				{Name: "metrics", ContainerPort: 8082},
+			},
+		)
+		deployment.Spec.Template.Spec.Containers[0].Name = mcpGatewayContainer
+
+		resp, err := processDeployment(logger, deployment, topology)
+		assert.NilError(t, err)
+		assert.Assert(t, resp.Policy != nil)
+		assert.Equal(t, resp.Policy.GetName(), mcpGatewayDeployment)
+		assert.Assert(t, is.Len(resp.Policy.Spec.Ingress, 1), "should have one ingress rule for metrics")
+		assert.DeepEqual(t, resp.Policy.Spec.Ingress[0].Ports[0].Port, new(intstr.FromInt(8082)))
 	})
 
 	t.Run("unknown deployment returns error", func(t *testing.T) {

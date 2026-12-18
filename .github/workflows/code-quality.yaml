@@ -35,6 +35,8 @@ jobs:
     needs: pre-job
     if: needs.pre-job.outputs.should_skip != 'true'
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: go1.27.4+auto
     defaults:
       run:
         shell: bash
@@ -117,6 +119,11 @@ jobs:
       - name: Validate release data
         if: ${{ !cancelled() }}
         run: make verify-prepare-release
+      - name: Verify component charts
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: make verify-component-charts
       - name: Test scripts
         if: ${{ !cancelled() }}
         run: make operator-sdk
@@ -129,6 +136,8 @@ jobs:
     needs: pre-job
     if: needs.pre-job.outputs.should_skip != 'true'
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: go1.27.4+auto
     permissions:
       contents: read
       checks: write

@@ -18,6 +18,12 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods
+    verbs:
+      - list
+  - apiGroups:
+      - ""
+    resources:
       - secrets
       - serviceaccounts
       - services
@@ -79,6 +85,7 @@ rules:
       - delete
       - get
       - list
+      - patch
       - update
       - watch
   - apiGroups:

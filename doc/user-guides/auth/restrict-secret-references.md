@@ -1,22 +1,22 @@
 # Restrict which namespaces can reference Secrets in AuthPolicies
 
-Kuadrant creates the AuthConfigs for every AuthPolicy in the namespace of the `Kuadrant` custom resource (the Kuadrant namespace), and Authorino reads the Secrets those AuthConfigs reference from that namespace. Any AuthPolicy, in any namespace, can therefore reference a Secret of the Kuadrant namespace by name, including Secrets its author has no permission to read. Some of those fields send the Secret's value to an endpoint the author chooses, for example `sharedSecretRef` on an HTTP metadata source or callback.
+Kuadrant creates the AuthConfigs for every AuthPolicy in the namespace of the `Kuadrant` custom resource (the Kuadrant namespace), and Authorino reads the Secrets those AuthConfigs reference from that namespace. Any AuthPolicy, in any namespace, can therefore reference a Secret of the Kuadrant namespace by name, including Secrets its author has no permission to read. Some of those fields send the Secret's value to an endpoint the author chooses, for example `sharedSecretRef` on an HTTP metadata source or callback. API key and client certificate (`x509`) authentication with `allNamespaces: true` go further: they make the AuthPolicy's routes accept credentials stored in Secrets of any namespace.
 
-The [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) in this guide lets a cluster administrator choose which namespaces may define such rules. AuthPolicies in any other namespace that reference a Secret by name are rejected when they are created or when their spec is changed.
+The [ValidatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) in this guide lets a cluster administrator choose which namespaces may define such rules. AuthPolicies in any other namespace that define them are rejected when they are created or when their spec is changed.
 
 ## What the policy covers
 
-AuthPolicy fields that reference a Secret by name, in `spec.rules`, `spec.defaults.rules` and `spec.overrides.rules`:
+AuthPolicy fields in `spec.rules`, `spec.defaults.rules` and `spec.overrides.rules`:
 
 | Section | Field |
 |---|---|
-| `authentication` | `oauth2Introspection.credentialsRef` |
+| `authentication` | `oauth2Introspection.credentialsRef`, `apiKey.allNamespaces: true`, `x509.allNamespaces: true` |
 | `metadata` | `http.sharedSecretRef`, `http.oauth2.clientSecretRef`, `uma.credentialsRef` |
 | `authorization` | `opa.externalPolicy.sharedSecretRef`, `opa.externalPolicy.oauth2.clientSecretRef`, `spicedb.sharedSecretRef` |
 | `response.success` | `headers.*.wristband.signingKeyRefs`, `filters.*.wristband.signingKeyRefs` |
 | `callbacks` | `http.sharedSecretRef`, `http.oauth2.clientSecretRef` |
 
-API key and client certificate (`x509`) authentication select Secrets by label, not by name, and are not affected.
+API key and client certificate authentication without `allNamespaces` select Secrets by label in the Kuadrant namespace and are not affected. Outbound URLs (`url`, `endpoint`) are not restricted by this policy.
 
 ## Prerequisites
 
@@ -25,19 +25,20 @@ API key and client certificate (`x509`) authentication select Secrets by label, 
 
 ## 1. Choose the trusted namespaces
 
-Only AuthPolicies in the trusted namespaces may reference Secrets by name. Always include the Kuadrant namespace. Add other namespaces only if everyone who can create AuthPolicies in them may use any Secret in the Kuadrant namespace, for example a namespace of Gateways that only platform engineers manage.
+Only AuthPolicies in the trusted namespaces may use the fields above. Always include the Kuadrant namespace. Add other namespaces only if everyone who can create AuthPolicies in them may use any Secret in the Kuadrant namespace and accept credentials from any namespace, for example a namespace of Gateways that only platform engineers manage.
 
 ## 2. Find existing AuthPolicies that reference Secrets
 
-The admission policy does not touch existing resources. List the AuthPolicies outside the trusted namespaces that already reference Secrets by name, replacing the namespaces in `trusted`:
+The admission policy does not touch existing resources. List the AuthPolicies outside the trusted namespaces that already use the fields above, replacing the namespaces in `trusted`:
 
 ```sh
 kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gateway-system" '
   ($trusted | split(",")) as $t
   | .items[]
   | select(.metadata.namespace as $ns | $t | index($ns) | not)
-  | select([.spec | paths(type == "object" or type == "array") | .[-1]
+  | select(([.spec | paths(type == "object" or type == "array") | .[-1]
       | select(. == "credentialsRef" or . == "sharedSecretRef" or . == "clientSecretRef" or . == "signingKeyRefs")] | length > 0)
+      or ([.spec | .. | objects | select(.allNamespaces? == true)] | length > 0))
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
@@ -70,6 +71,11 @@ spec:
       expression: >-
         variables.ruleSets.exists(r, has(r.authentication) && r.authentication.exists(k,
           has(r.authentication[k].oauth2Introspection) && has(r.authentication[k].oauth2Introspection.credentialsRef)))
+    - name: allNamespacesSelectors
+      expression: >-
+        variables.ruleSets.exists(r, has(r.authentication) && r.authentication.exists(k,
+          (has(r.authentication[k].apiKey) && has(r.authentication[k].apiKey.allNamespaces) && r.authentication[k].apiKey.allNamespaces) ||
+          (has(r.authentication[k].x509) && has(r.authentication[k].x509.allNamespaces) && r.authentication[k].x509.allNamespaces)))
     - name: metadataRefs
       expression: >-
         variables.ruleSets.exists(r, has(r.metadata) && r.metadata.exists(k,
@@ -92,8 +98,8 @@ spec:
           has(r.callbacks[k].http) && (has(r.callbacks[k].http.sharedSecretRef) || has(r.callbacks[k].http.oauth2))))
     - name: referencesSecrets
       expression: >-
-        variables.authenticationRefs || variables.metadataRefs || variables.authorizationRefs ||
-        variables.responseRefs || variables.callbackRefs
+        variables.authenticationRefs || variables.allNamespacesSelectors || variables.metadataRefs ||
+        variables.authorizationRefs || variables.responseRefs || variables.callbackRefs
     # Updates that leave the spec untouched (labels, annotations, finalizers) are always allowed,
     # so existing AuthPolicies keep working and Kuadrant can still manage its finalizer.
     - name: specUnchanged
@@ -102,8 +108,9 @@ spec:
     - expression: "variables.specUnchanged || !variables.referencesSecrets"
       messageExpression: >-
         'AuthPolicies in namespace ' + object.metadata.namespace + ' cannot reference Secrets by name ' +
-        '(credentialsRef, sharedSecretRef, oauth2 clientSecretRef, wristband signingKeyRefs). ' +
-        'Those Secrets are read from the Kuadrant namespace. Ask a cluster administrator to define this rule in a trusted namespace.'
+        '(credentialsRef, sharedSecretRef, oauth2 clientSecretRef, wristband signingKeyRefs) ' +
+        'or set allNamespaces on apiKey or x509 authentication. ' +
+        'Ask a cluster administrator to define this rule in a trusted namespace.'
       reason: Forbidden
 EOF
 ```
@@ -168,7 +175,7 @@ The same AuthPolicy in a trusted namespace is accepted.
 ## How existing AuthPolicies behave
 
 - AuthPolicies that existed before the admission policy keep working, and changes to their labels, annotations and finalizers are still allowed.
-- Any change to the spec of such an AuthPolicy is rejected while it still references a Secret by name. Removing the reference is allowed.
+- Any change to the spec of such an AuthPolicy is rejected while it still uses one of the fields above. Removing them is allowed.
 - Use the command in [step 2](#2-find-existing-authpolicies-that-reference-secrets) to find them.
 
 ## Remove the restriction

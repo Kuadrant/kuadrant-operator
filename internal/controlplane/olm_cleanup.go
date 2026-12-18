@@ -112,40 +112,66 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 		return OLMCleanupResult{Skipped: true}
 	}
 
-	if !c.isOLMInstalled() {
-		c.logger.V(1).Info("OLM not detected, skipping migration")
-		c.cleaned = true
-		return OLMCleanupResult{Summary: "OLM not detected, no migration needed"}
-	}
-
-	// Add component migrate functions here once it's consolidated.
-	migrations := []func(context.Context) (ComponentCleanupResult, error){
-		c.migrateDNSOperator,
-		c.migrateMCPGateway,
-		c.migrateAuthorinoOperator,
-		c.migrateLimitadorOperator,
-	}
+	// Record which CRDs OLM manages before the migrations below strip that
+	// metadata; removeStaleOLMClusterRoles needs it to tell a retired OLM
+	// install from a live one.
+	olmManaged, snapshotErr := c.olmManagedStaleRoleCRDs(ctx)
 
 	var results []ComponentCleanupResult
 	var errs []string
+	retired := map[string]bool{}
 	cleanedCount := 0
-	for _, migrate := range migrations {
-		result, err := migrate(ctx)
+	olmInstalled := c.isOLMInstalled()
+	if olmInstalled {
+		// Add component migrate functions here once it's consolidated.
+		migrations := []func(context.Context) (ComponentCleanupResult, error){
+			c.migrateDNSOperator,
+			c.migrateMCPGateway,
+			c.migrateAuthorinoOperator,
+			c.migrateLimitadorOperator,
+		}
+
+		for _, migrate := range migrations {
+			result, err := migrate(ctx)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", result.Package, err))
+				continue
+			}
+			if result.CSVName != "" {
+				retired[result.Package] = true
+			}
+			if result.SubscriptionName == "" && result.CSVName == "" {
+				continue
+			}
+			results = append(results, result)
+			cleanedCount++
+		}
+	} else {
+		c.logger.V(1).Info("OLM not detected, skipping migration")
+	}
+
+	// Runs on every start-up, also without OLM and when no CSV was migrated
+	// above: the ClusterRoles are aggregated by Kubernetes RBAC, not by OLM,
+	// and clusters may have migrated with an earlier release.
+	if snapshotErr != nil {
+		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", snapshotErr))
+	} else {
+		deletedRoles, err := c.removeStaleOLMClusterRoles(ctx, olmManaged, retired)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", result.Package, err))
-			continue
+			errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
 		}
-		if result.SubscriptionName == "" && result.CSVName == "" {
-			continue
+		if len(deletedRoles) > 0 {
+			c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
 		}
-		results = append(results, result)
-		cleanedCount++
 	}
 
 	c.cleaned = true
 
 	if len(errs) > 0 {
 		return OLMCleanupResult{Error: fmt.Sprintf("partial cleanup: %s", strings.Join(errs, "; "))}
+	}
+	if !olmInstalled {
+		return OLMCleanupResult{Summary: "OLM not detected, no migration needed"}
 	}
 	return OLMCleanupResult{
 		Summary:    fmt.Sprintf("migrated %d component(s) off OLM", cleanedCount),
@@ -540,9 +566,14 @@ func (c *OLMCleaner) deleteSubscriptionForPackage(ctx context.Context, namespace
 	return "", nil
 }
 
+// olmCopiedCSVLabel marks the copies OLM makes of a CSV installed for several
+// namespaces in each target namespace. Deleting a copy does not uninstall the
+// operator: OLM recreates it from the original CSV in its own namespace.
+const olmCopiedCSVLabel = "olm.copiedFrom"
+
 // deleteCSVForPackage deletes the ClusterServiceVersion for the given OLM
-// package in namespace, if one exists. Returns the deleted CSV's name, or ""
-// if none was found.
+// package in namespace, if one exists. Copies of a CSV installed in another
+// namespace are skipped. Returns the deleted CSV's name, or "" if none was found.
 func (c *OLMCleaner) deleteCSVForPackage(ctx context.Context, namespace, pkg string) (string, error) {
 	csvs, err := c.client.Resource(csvGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -552,6 +583,10 @@ func (c *OLMCleaner) deleteCSVForPackage(ctx context.Context, namespace, pkg str
 	for i := range csvs.Items {
 		name := csvs.Items[i].GetName()
 		if !isCSVForPackage(name, pkg) {
+			continue
+		}
+		if from, copied := csvs.Items[i].GetLabels()[olmCopiedCSVLabel]; copied {
+			c.logger.V(1).Info("skipping copied OLM CSV", "name", name, "copiedFrom", from)
 			continue
 		}
 		c.logger.Info("deleting OLM CSV", "name", name)

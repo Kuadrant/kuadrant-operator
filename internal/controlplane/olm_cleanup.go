@@ -142,6 +142,16 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 		cleanedCount++
 	}
 
+	// Runs on every start-up, not only when a CSV was migrated above, so it
+	// also covers clusters that migrated with an earlier release.
+	deletedRoles, err := c.removeStaleOLMClusterRoles(ctx)
+	if err != nil {
+		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
+	}
+	if len(deletedRoles) > 0 {
+		c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
+	}
+
 	c.cleaned = true
 
 	if len(errs) > 0 {

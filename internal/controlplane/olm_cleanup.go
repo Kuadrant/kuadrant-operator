@@ -112,50 +112,66 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 		return OLMCleanupResult{Skipped: true}
 	}
 
-	if !c.isOLMInstalled() {
-		c.logger.V(1).Info("OLM not detected, skipping migration")
-		c.cleaned = true
-		return OLMCleanupResult{Summary: "OLM not detected, no migration needed"}
-	}
-
-	// Add component migrate functions here once it's consolidated.
-	migrations := []func(context.Context) (ComponentCleanupResult, error){
-		c.migrateDNSOperator,
-		c.migrateMCPGateway,
-		c.migrateAuthorinoOperator,
-		c.migrateLimitadorOperator,
-	}
+	// Record which CRDs OLM manages before the migrations below strip that
+	// metadata; removeStaleOLMClusterRoles needs it to tell a retired OLM
+	// install from a live one.
+	olmManaged, snapshotErr := c.olmManagedStaleRoleCRDs(ctx)
 
 	var results []ComponentCleanupResult
 	var errs []string
+	retired := map[string]bool{}
 	cleanedCount := 0
-	for _, migrate := range migrations {
-		result, err := migrate(ctx)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", result.Package, err))
-			continue
+	olmInstalled := c.isOLMInstalled()
+	if olmInstalled {
+		// Add component migrate functions here once it's consolidated.
+		migrations := []func(context.Context) (ComponentCleanupResult, error){
+			c.migrateDNSOperator,
+			c.migrateMCPGateway,
+			c.migrateAuthorinoOperator,
+			c.migrateLimitadorOperator,
 		}
-		if result.SubscriptionName == "" && result.CSVName == "" {
-			continue
+
+		for _, migrate := range migrations {
+			result, err := migrate(ctx)
+			if err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", result.Package, err))
+				continue
+			}
+			if result.CSVName != "" {
+				retired[result.Package] = true
+			}
+			if result.SubscriptionName == "" && result.CSVName == "" {
+				continue
+			}
+			results = append(results, result)
+			cleanedCount++
 		}
-		results = append(results, result)
-		cleanedCount++
+	} else {
+		c.logger.V(1).Info("OLM not detected, skipping migration")
 	}
 
-	// Runs on every start-up, not only when a CSV was migrated above, so it
-	// also covers clusters that migrated with an earlier release.
-	deletedRoles, err := c.removeStaleOLMClusterRoles(ctx)
-	if err != nil {
-		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
-	}
-	if len(deletedRoles) > 0 {
-		c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
+	// Runs on every start-up, also without OLM and when no CSV was migrated
+	// above: the ClusterRoles are aggregated by Kubernetes RBAC, not by OLM,
+	// and clusters may have migrated with an earlier release.
+	if snapshotErr != nil {
+		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", snapshotErr))
+	} else {
+		deletedRoles, err := c.removeStaleOLMClusterRoles(ctx, olmManaged, retired)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
+		}
+		if len(deletedRoles) > 0 {
+			c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
+		}
 	}
 
 	c.cleaned = true
 
 	if len(errs) > 0 {
 		return OLMCleanupResult{Error: fmt.Sprintf("partial cleanup: %s", strings.Join(errs, "; "))}
+	}
+	if !olmInstalled {
+		return OLMCleanupResult{Summary: "OLM not detected, no migration needed"}
 	}
 	return OLMCleanupResult{
 		Summary:    fmt.Sprintf("migrated %d component(s) off OLM", cleanedCount),

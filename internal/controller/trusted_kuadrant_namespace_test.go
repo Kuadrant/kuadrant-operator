@@ -385,6 +385,74 @@ func TestTrustedKuadrantNamespacePinner(t *testing.T) {
 	})
 }
 
+// The operator must start even if the ConfigMap cannot be written (for example
+// because a quota or an admission policy rejects it) or the Kuadrant CRs cannot
+// be listed. Otherwise an upgrade would leave it crash-looping.
+func TestResolveTrustedKuadrantNamespaceWriteAndListFailures(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a failed ConfigMap write pins the namespace in memory and the pinner retries it", func(t *testing.T) {
+		resetPin(t)
+		client := newTestDynamicClient(t, newTestKuadrant("tenant", 20), newTestKuadrant("kuadrant-system", 10))
+		failWrites := true
+		client.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failWrites {
+				return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, TrustedKuadrantNamespaceConfigMapName, nil)
+			}
+			return false, nil, nil
+		})
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatalf("operator would not start: %v", err)
+		}
+		if ns, pinned := trustedKuadrantNamespace(); !pinned || ns != "kuadrant-system" || pinnedKuadrantNamespacePersisted.Load() {
+			t.Errorf("pinned %q (%v, persisted %v), want %q not persisted", ns, pinned, pinnedKuadrantNamespacePersisted.Load(), "kuadrant-system")
+		}
+		topology := newTestKuadrantTopology(t, newTestKuadrant("tenant", 20), newTestKuadrant("kuadrant-system", 10), newTestKuadrant("other", 1))
+		if got := GetKuadrantFromTopology(topology, nil); got == nil || got.GetNamespace() != "kuadrant-system" {
+			t.Errorf("selected %v, want the Kuadrant CR in kuadrant-system", got)
+		}
+
+		failWrites = false
+		if err := newTrustedKuadrantNamespacePinner(client, testOperatorNamespace).Reconcile(ctx, nil, topology, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if ns, found := recordedTrustedNamespace(t, client); !found || ns != "kuadrant-system" {
+			t.Errorf("recorded %q (%v), want %q", ns, found, "kuadrant-system")
+		}
+		if ns, _ := trustedKuadrantNamespace(); ns != "kuadrant-system" || !pinnedKuadrantNamespacePersisted.Load() {
+			t.Errorf("pinned %q (persisted %v), want %q persisted", ns, pinnedKuadrantNamespacePersisted.Load(), "kuadrant-system")
+		}
+	})
+
+	t.Run("a failed Kuadrant CR list leaves pinning to the init workflow", func(t *testing.T) {
+		resetPin(t)
+		client := newTestDynamicClient(t, newTestKuadrant("kuadrant-system", 10))
+		client.PrependReactor("list", "kuadrants", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("unavailable")
+		})
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err != nil {
+			t.Fatalf("operator would not start: %v", err)
+		}
+		if _, pinned := trustedKuadrantNamespace(); pinned {
+			t.Error("expected no pin")
+		}
+	})
+
+	t.Run("a failed ConfigMap read still stops the operator", func(t *testing.T) {
+		resetPin(t)
+		client := newTestDynamicClient(t, newTestKuadrant("tenant", 1))
+		client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewServiceUnavailable("unavailable")
+		})
+
+		if err := ResolveTrustedKuadrantNamespace(ctx, client, testOperatorNamespace, logr.Discard()); err == nil {
+			t.Error("expected an error: without the recorded namespace a tenant's Kuadrant CR could be honoured")
+		}
+	})
+}
+
 func TestTrustedKuadrantNamespacePinnerFillsEmptyConfigMap(t *testing.T) {
 	resetPin(t)
 	client := newTestDynamicClient(t, newTestTrustedNamespaceConfigMap(""))

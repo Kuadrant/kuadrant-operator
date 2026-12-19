@@ -101,8 +101,11 @@ func isTrustedKuadrant(namespace string) bool {
 }
 
 // ResolveTrustedKuadrantNamespace determines the trusted namespace at start-up,
-// before any reconciliation runs. It never fails because no Kuadrant CR exists
-// yet: the namespace is then pinned when the first one appears.
+// before any reconciliation runs. It only fails if the ConfigMap cannot be read,
+// because the operator could then honour a Kuadrant CR other than the recorded
+// one. It does not fail because no Kuadrant CR exists yet, because the Kuadrant
+// CRs cannot be listed, or because the ConfigMap cannot be written: the
+// namespace is then pinned, or its write retried, by the init workflow.
 func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interface, operatorNamespace string, logger logr.Logger) error {
 	if ns := strings.TrimSpace(os.Getenv(EnvKuadrantNamespace)); ns != "" {
 		setTrustedKuadrantNamespace(ns, true)
@@ -123,11 +126,10 @@ func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interfa
 
 	list, err := client.Resource(kuadrantv1beta1.KuadrantsResource).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			// Kuadrant CRD not installed yet
-			return nil
+		if !apierrors.IsNotFound(err) { // NotFound: Kuadrant CRD not installed yet
+			logger.Error(err, "failed to list Kuadrant CRs; the trusted namespace will be recorded by the init workflow")
 		}
-		return fmt.Errorf("failed to list Kuadrant CRs: %w", err)
+		return nil
 	}
 	// Same selection as GetKuadrantFromTopology without a pin: the oldest CR not being deleted.
 	candidates := lo.FilterMap(list.Items, func(item unstructured.Unstructured, _ int) (controller.Object, bool) {
@@ -139,9 +141,13 @@ func ResolveTrustedKuadrantNamespace(ctx context.Context, client dynamic.Interfa
 	}
 	sort.Sort(controller.ObjectsByCreationTimestamp(candidates))
 
-	ns, err = pinTrustedKuadrantNamespace(ctx, client, operatorNamespace, candidates[0].GetNamespace())
+	candidate := candidates[0].GetNamespace()
+	ns, err = pinTrustedKuadrantNamespace(ctx, client, operatorNamespace, candidate)
 	if err != nil {
-		return err
+		// Keep honouring the candidate in this process; the init workflow retries the write.
+		setTrustedKuadrantNamespace(candidate, false)
+		logger.Error(err, "failed to record the trusted Kuadrant namespace; will retry", "namespace", candidate)
+		return nil
 	}
 	logger.Info("recorded the namespace of the existing Kuadrant CR as trusted", "namespace", ns, "configmap", fmt.Sprintf("%s/%s", operatorNamespace, TrustedKuadrantNamespaceConfigMapName))
 	return nil

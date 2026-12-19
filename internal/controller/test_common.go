@@ -116,6 +116,9 @@ func SetupKuadrantOperatorForTest(s *runtime.Scheme, cfg *rest.Config, waitContr
 	dClient, err := dynamic.NewForConfig(mgr.GetConfig())
 	Expect(err).NotTo(HaveOccurred())
 
+	// The suites create a Kuadrant CR in a fresh namespace for every test.
+	trustAnyKuadrantNamespace.Store(true)
+
 	stateOfTheWorld, err := NewPolicyMachineryController(mgr, dClient, log.Log)
 	Expect(err).NotTo(HaveOccurred())
 

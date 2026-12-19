@@ -789,6 +789,7 @@ func (b *BootOptionsBuilder) getExtensionsOptions() []controller.ControllerOptio
 		b.logger.Error(err, "failed to create extension manager")
 		return opts
 	}
+	extManager.SetKuadrantFilter(isTrustedKuadrant)
 	extManager.SetChangeNotifier(extManager.TriggerReconciliation)
 
 	opts = append(opts, controller.WithRunnable(
@@ -801,8 +802,21 @@ func (b *BootOptionsBuilder) getExtensionsOptions() []controller.ControllerOptio
 }
 
 func getKuadrantWatcherPredicate() ctrlruntimepredicate.TypedPredicate[*kuadrantv1beta1.Kuadrant] {
+	// Events from Kuadrant CRs in untrusted namespaces are dropped: those CRs are
+	// ignored, and their changes must not trigger cluster-wide reconciliations.
+	// Deletions are let through so that CRs seen before the namespace was pinned
+	// leave the topology.
 	return ctrlruntimepredicate.TypedFuncs[*kuadrantv1beta1.Kuadrant]{
+		CreateFunc: func(e event.TypedCreateEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			return isTrustedKuadrant(e.Object.GetNamespace())
+		},
+		GenericFunc: func(e event.TypedGenericEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			return isTrustedKuadrant(e.Object.GetNamespace())
+		},
 		UpdateFunc: func(e event.TypedUpdateEvent[*kuadrantv1beta1.Kuadrant]) bool {
+			if !isTrustedKuadrant(e.ObjectNew.GetNamespace()) {
+				return false
+			}
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
 				return true
 			}
@@ -957,6 +971,7 @@ func initWorkflow(client *dynamic.DynamicClient) *controller.Workflow {
 		Precondition: traceReconcileFunc("init.event_logger", NewEventLogger().Log),
 		Tasks: []controller.ReconcileFunc{
 			traceReconcileFunc("init.topology_reconciler", NewTopologyReconciler(client, operatorNamespace).Reconcile),
+			traceReconcileFunc("init.trusted_kuadrant_namespace", newTrustedKuadrantNamespacePinner(client, operatorNamespace).Reconcile),
 		},
 	}
 }
@@ -1002,7 +1017,7 @@ func GetKuadrantFromTopology(topology *machinery.Topology, state *sync.Map) *kua
 	}
 	kuadrants := lo.FilterMap(topology.Objects().Roots(), func(root machinery.Object, _ int) (controller.Object, bool) {
 		o, isSortable := root.(controller.Object)
-		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && o.GetDeletionTimestamp() == nil
+		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && o.GetDeletionTimestamp() == nil && isTrustedKuadrant(o.GetNamespace())
 	})
 	if len(kuadrants) == 0 {
 		return nil
@@ -1018,7 +1033,7 @@ func GetKuadrantFromTopology(topology *machinery.Topology, state *sync.Map) *kua
 func GetKuadrantFromTopologyDuringDeletion(topology *machinery.Topology) *kuadrantv1beta1.Kuadrant {
 	kuadrants := lo.FilterMap(topology.Objects().Roots(), func(root machinery.Object, _ int) (controller.Object, bool) {
 		o, isSortable := root.(controller.Object)
-		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind
+		return o, isSortable && root.GroupVersionKind().GroupKind() == kuadrantv1beta1.KuadrantGroupKind && isTrustedKuadrant(o.GetNamespace())
 	})
 	if len(kuadrants) == 0 {
 		return nil

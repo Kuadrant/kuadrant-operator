@@ -36,6 +36,24 @@ rules:
   - create
   - patch
 - apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - create
+- apiGroups:
+  - admissionregistration.k8s.io
+  resourceNames:
+  - kuadrant-restrict-kuadrant-creation
+  resources:
+  - validatingadmissionpolicies
+  - validatingadmissionpolicybindings
+  verbs:
+  - delete
+  - get
+  - update
+- apiGroups:
   - apiextensions.k8s.io
   resources:
   - customresourcedefinitions
@@ -408,6 +426,32 @@ rules:
   - clusterroles
   verbs:
   - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - authconfigs.authorino.kuadrant.io-v1beta1-admin
+  - authconfigs.authorino.kuadrant.io-v1beta1-edit
+  - authconfigs.authorino.kuadrant.io-v1beta1-view
+  - authconfigs.authorino.kuadrant.io-v1beta2-admin
+  - authconfigs.authorino.kuadrant.io-v1beta2-edit
+  - authconfigs.authorino.kuadrant.io-v1beta2-view
+  - authconfigs.authorino.kuadrant.io-v1beta3-admin
+  - authconfigs.authorino.kuadrant.io-v1beta3-edit
+  - authconfigs.authorino.kuadrant.io-v1beta3-view
+  - authorinos.operator.authorino.kuadrant.io-v1beta1-admin
+  - authorinos.operator.authorino.kuadrant.io-v1beta1-edit
+  - authorinos.operator.authorino.kuadrant.io-v1beta1-view
+  - dnshealthcheckprobes.kuadrant.io-v1alpha1-admin
+  - dnshealthcheckprobes.kuadrant.io-v1alpha1-edit
+  - dnshealthcheckprobes.kuadrant.io-v1alpha1-view
+  - dnsrecords.kuadrant.io-v1alpha1-admin
+  - dnsrecords.kuadrant.io-v1alpha1-edit
+  - dnsrecords.kuadrant.io-v1alpha1-view
+  resources:
+  - clusterroles
+  verbs:
+  - delete
+  - get
 - apiGroups:
   - rbac.authorization.k8s.io
   resourceNames:

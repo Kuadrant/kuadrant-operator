@@ -21,7 +21,12 @@ spec:
   # Minimum version for Gateway API v1.5 spec.tls.frontend support: v1.28.0
   version: v1.29.1
   namespace: istio-system
-  # Disable autoscaling to reduce dev resources
   values:
+    # Pull Istio images from Docker Hub through Google's mirror, like the kind
+    # node image, instead of the default gcr.io/istio-release, which rejects
+    # anonymous pulls with 403 Forbidden.
+    global:
+      hub: mirror.gcr.io/istio
+    # Disable autoscaling to reduce dev resources
     pilot:
       autoscaleEnabled: false

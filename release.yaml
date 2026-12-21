@@ -1,5 +1,5 @@
 kuadrant-operator:
-  version: "1.6.2"
+  version: "1.6.3-rc1"
 olm:
   channels:
     - "stable"

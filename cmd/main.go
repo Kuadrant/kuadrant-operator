@@ -362,6 +362,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Uncached client: the operator may only read its own admission policy by
+	// name, it cannot list or watch admission policies cluster-wide.
+	admissionPolicyClient, err := client.New(restConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "unable to create admission policy client")
+		os.Exit(1)
+	}
+	if err := mgr.Add(controlplane.NewKuadrantAdmissionPolicyRunnable(admissionPolicyClient, cpLogger)); err != nil {
+		setupLog.Error(err, "unable to register Kuadrant admission policy runnable")
+		os.Exit(1)
+	}
+
 	dynamicClient, err := dynamic.NewForConfig(mgr.GetConfig())
 	if err != nil {
 		setupLog.Error(err, "unable to create dynamic client")

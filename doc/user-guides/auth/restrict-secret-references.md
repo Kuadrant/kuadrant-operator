@@ -22,7 +22,7 @@ API key and client certificate authentication without `allNamespaces` select Sec
 
 - **Kubernetes 1.30 or newer** (OpenShift 4.17 or newer), where ValidatingAdmissionPolicy is generally available (`admissionregistration.k8s.io/v1`).
 - Permission to create cluster-scoped `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` resources.
-- `kubectl` and `jq`, for the audit command in step 2.
+- `kubectl` and `jq` 1.6 or newer, for the audit command in step 2.
 
 ## 1. Choose the trusted namespaces
 
@@ -34,31 +34,27 @@ The admission policy does not touch existing resources. List the AuthPolicies ou
 
 ```sh
 policies=$(kubectl get authpolicies -A -o json) && printf '%s\n' "$policies" | jq -r --arg trusted "kuadrant-system,gateway-system" '
-  ($trusted | split(",")) as $t
-  | [ "authentication.*.oauth2Introspection.credentialsRef",
-      "authentication.*.apiKey.allNamespaces",
-      "authentication.*.x509.allNamespaces",
-      "metadata.*.http.sharedSecretRef",
-      "metadata.*.http.oauth2.clientSecretRef",
-      "metadata.*.uma.credentialsRef",
-      "authorization.*.opa.externalPolicy.sharedSecretRef",
-      "authorization.*.opa.externalPolicy.oauth2.clientSecretRef",
-      "authorization.*.spicedb.sharedSecretRef",
-      "response.success.headers.*.wristband.signingKeyRefs",
-      "response.success.filters.*.wristband.signingKeyRefs",
-      "callbacks.*.http.sharedSecretRef",
-      "callbacks.*.http.oauth2.clientSecretRef" ] as $covered
-  | .items[]
-  | select(.metadata.namespace as $ns | $t | index($ns) | not)
-  | select([.spec | paths as $p | getpath($p) as $v
-      | (if $p[0] == "rules" then $p[1:]
-         elif ($p[0] == "defaults" or $p[0] == "overrides") and $p[1] == "rules" then $p[2:]
-         else [] end) as $r
-      | (if $r[0] == "response" then $r[0:3] + ["*"] + $r[4:] else $r[0:1] + ["*"] + $r[2:] end
-         | map(tostring) | join(".")) as $field
-      | select(($covered | index($field))
-          and (($v | type == "object" and has("name")) or ($v | type == "array" and length > 0) or $v == true))]
-    | length > 0)
+  def secretRef: type == "object" and has("name");
+  def keyRefs:   type == "array"  and length > 0;
+  def allNs:     . == true;
+  def ruleSets:  (.rules // {}), (.defaults.rules // {}), (.overrides.rules // {});
+  def covered:
+    (.authentication[]?.oauth2Introspection.credentialsRef       | select(secretRef)),
+    (.authentication[]?.apiKey.allNamespaces                     | select(allNs)),
+    (.authentication[]?.x509.allNamespaces                       | select(allNs)),
+    (.metadata[]?.http.sharedSecretRef                           | select(secretRef)),
+    (.metadata[]?.http.oauth2.clientSecretRef                    | select(secretRef)),
+    (.metadata[]?.uma.credentialsRef                             | select(secretRef)),
+    (.authorization[]?.opa.externalPolicy.sharedSecretRef        | select(secretRef)),
+    (.authorization[]?.opa.externalPolicy.oauth2.clientSecretRef | select(secretRef)),
+    (.authorization[]?.spicedb.sharedSecretRef                   | select(secretRef)),
+    (.response.success.headers[]?.wristband.signingKeyRefs       | select(keyRefs)),
+    (.response.success.filters[]?.wristband.signingKeyRefs       | select(keyRefs)),
+    (.callbacks[]?.http.sharedSecretRef                          | select(secretRef)),
+    (.callbacks[]?.http.oauth2.clientSecretRef                   | select(secretRef));
+  .items[]
+  | select(.metadata.namespace as $ns | ($trusted | split(",") | map(ltrimstr(" ") | rtrimstr(" "))) | index($ns) | not)
+  | select(any(.spec | ruleSets | covered; .))
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
 
@@ -172,10 +168,10 @@ Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secre
 Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig, replacing `kuadrant-system` with your Kuadrant namespace:
 
 ```sh
-authconfigs=$(kubectl get authconfigs -n kuadrant-system -o yaml) && printf '%s\n' "$authconfigs" | grep -c 'https://unexpected.example.com'
+authconfigs=$(kubectl get authconfigs -n kuadrant-system -o yaml) && { printf '%s\n' "$authconfigs" | grep -c 'https://unexpected.example.com' || true; }
 ```
 
-It should print `0`. If `kubectl get` fails, nothing is printed.
+It should print `0`. If `kubectl get` fails, it prints its error instead of a count.
 
 ## 6. Verify
 

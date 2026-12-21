@@ -207,16 +207,19 @@ func TestNewKuadrantAdmissionPolicyRunnable_DisableEnv(t *testing.T) {
 }
 
 func TestKuadrantAdmissionPolicy_StartRetriesAfterFailure(t *testing.T) {
+	// only the runnable's client fails; the test polls through the base client,
+	// so the polling cannot use up the simulated failures
 	var failures atomic.Int32
-	c := admissionPolicyClientBuilder(t).WithInterceptorFuncs(interceptor.Funcs{
+	c := admissionPolicyClientBuilder(t).Build()
+	failing := interceptor.NewClient(c, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if failures.Add(1) <= 2 {
 				return errors.New("transient")
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
-	}).Build()
-	r := &KuadrantAdmissionPolicyRunnable{client: c, logger: logr.Discard(), interval: time.Hour, retryBackoff: time.Millisecond}
+	})
+	r := &KuadrantAdmissionPolicyRunnable{client: failing, logger: logr.Discard(), interval: time.Hour, retryBackoff: time.Millisecond}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -242,5 +245,8 @@ func TestKuadrantAdmissionPolicy_StartRetriesAfterFailure(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not return after the context was cancelled")
+	}
+	if got := failures.Load(); got < 3 {
+		t.Fatalf("expected the runnable to get past 2 failed reads, got %d reads", got)
 	}
 }

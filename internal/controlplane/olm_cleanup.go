@@ -112,14 +112,8 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 		return OLMCleanupResult{Skipped: true}
 	}
 
-	// Record which CRDs OLM manages before the migrations below strip that
-	// metadata; removeStaleOLMClusterRoles needs it to tell a retired OLM
-	// install from a live one.
-	olmManaged, snapshotErr := c.olmManagedStaleRoleCRDs(ctx)
-
 	var results []ComponentCleanupResult
 	var errs []string
-	retired := map[string]bool{}
 	cleanedCount := 0
 	olmInstalled := c.isOLMInstalled()
 	if olmInstalled {
@@ -137,9 +131,6 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 				errs = append(errs, fmt.Sprintf("%s: %v", result.Package, err))
 				continue
 			}
-			if result.CSVName != "" {
-				retired[result.Package] = true
-			}
 			if result.SubscriptionName == "" && result.CSVName == "" {
 				continue
 			}
@@ -153,16 +144,12 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 	// Runs on every start-up, also without OLM and when no CSV was migrated
 	// above: the ClusterRoles are aggregated by Kubernetes RBAC, not by OLM,
 	// and clusters may have migrated with an earlier release.
-	if snapshotErr != nil {
-		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", snapshotErr))
-	} else {
-		deletedRoles, err := c.removeStaleOLMClusterRoles(ctx, olmManaged, retired)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
-		}
-		if len(deletedRoles) > 0 {
-			c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
-		}
+	deletedRoles, err := c.removeStaleOLMClusterRoles(ctx)
+	if err != nil {
+		errs = append(errs, fmt.Sprintf("stale OLM ClusterRoles: %v", err))
+	}
+	if len(deletedRoles) > 0 {
+		c.logger.Info("deleted stale OLM ClusterRoles", "names", deletedRoles)
 	}
 
 	c.cleaned = true

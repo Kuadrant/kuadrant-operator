@@ -58,6 +58,7 @@ spec:
     issuerURL: https://idp-provider.example.org
   auth:
     # Claims contains the JWT Claims https://www.rfc-editor.org/rfc/rfc7519.html#section-4
+    # A dot in a claim name reads a nested claim (up to 10 levels), e.g. `realm_access.roles` for Keycloak realm roles.
     claims:
       group: kuadrant
 

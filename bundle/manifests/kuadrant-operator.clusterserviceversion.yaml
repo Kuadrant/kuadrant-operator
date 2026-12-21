@@ -670,12 +670,6 @@ spec:
           - update
           - watch
         - apiGroups:
-          - operators.coreos.com
-          resources:
-          - clusterserviceversions
-          verbs:
-          - list
-        - apiGroups:
           - rbac.authorization.k8s.io
           resourceNames:
           - authorino-operator-manager

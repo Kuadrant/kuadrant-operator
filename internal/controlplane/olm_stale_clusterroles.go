@@ -35,10 +35,6 @@ import (
 
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,resourceNames=authorinos.operator.authorino.kuadrant.io-v1beta1-admin;authorinos.operator.authorino.kuadrant.io-v1beta1-edit;authorinos.operator.authorino.kuadrant.io-v1beta1-view;authconfigs.authorino.kuadrant.io-v1beta1-admin;authconfigs.authorino.kuadrant.io-v1beta1-edit;authconfigs.authorino.kuadrant.io-v1beta1-view;authconfigs.authorino.kuadrant.io-v1beta2-admin;authconfigs.authorino.kuadrant.io-v1beta2-edit;authconfigs.authorino.kuadrant.io-v1beta2-view;authconfigs.authorino.kuadrant.io-v1beta3-admin;authconfigs.authorino.kuadrant.io-v1beta3-edit;authconfigs.authorino.kuadrant.io-v1beta3-view;dnsrecords.kuadrant.io-v1alpha1-admin;dnsrecords.kuadrant.io-v1alpha1-edit;dnsrecords.kuadrant.io-v1alpha1-view;dnshealthcheckprobes.kuadrant.io-v1alpha1-admin;dnshealthcheckprobes.kuadrant.io-v1alpha1-edit;dnshealthcheckprobes.kuadrant.io-v1alpha1-view,verbs=get;delete
 
-// Listing CSVs in every namespace tells a live OLM install of these CRDs,
-// anywhere in the cluster, from a retired one.
-//+kubebuilder:rbac:groups=operators.coreos.com,resources=clusterserviceversions,verbs=list
-
 var clusterRoleGVR = schema.GroupVersionResource{
 	Group:    "rbac.authorization.k8s.io",
 	Version:  "v1",
@@ -72,73 +68,18 @@ func staleOLMClusterRoleNames(crd string, versions []string) []string {
 	return names
 }
 
-// liveOLMOwnedCRDVersions returns, per CRD, the versions that an original
-// (not copied) CSV owns, in any namespace, unless the CSV is being deleted.
-// OLM keeps the per-CRD ClusterRoles of those versions, so they are not stale.
-// Without OLM, no CSV owns anything.
-func (c *OLMCleaner) liveOLMOwnedCRDVersions(ctx context.Context) (map[string]map[string]bool, error) {
-	owned := map[string]map[string]bool{}
-	csvs, err := c.client.Resource(csvGVR).List(ctx, metav1.ListOptions{LabelSelector: "!" + olmCopiedCSVLabel})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return owned, nil
-		}
-		return nil, fmt.Errorf("listing CSVs: %w", err)
-	}
-	for i := range csvs.Items {
-		csv := &csvs.Items[i]
-		if _, copied := csv.GetLabels()[olmCopiedCSVLabel]; copied || csv.GetDeletionTimestamp() != nil {
-			continue
-		}
-		crds, _, _ := unstructured.NestedSlice(csv.Object, "spec", "customresourcedefinitions", "owned")
-		for _, item := range crds {
-			crd, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			name, _ := crd["name"].(string)
-			version, _ := crd["version"].(string)
-			if name == "" || version == "" {
-				continue
-			}
-			if owned[name] == nil {
-				owned[name] = map[string]bool{}
-			}
-			owned[name][version] = true
-		}
-	}
-	return owned, nil
-}
-
 // removeStaleOLMClusterRoles deletes the OLM-generated per-CRD ClusterRoles of
-// the authorino-operator and dns-operator CRDs. The ClusterRoles of a CRD
-// version that a live CSV still owns, in any namespace, are kept (see
-// liveOLMOwnedCRDVersions); this is checked on every start-up, so a CSV whose
-// deletion failed keeps them too. It returns the names of the deleted
-// ClusterRoles. A failure on one ClusterRole or CRD does not stop the others
-// from being removed; the errors are joined. If the CSVs cannot be listed,
-// nothing is deleted.
+// the authorino-operator and dns-operator CRDs. It returns the names of the
+// deleted ClusterRoles. A failure on one ClusterRole or CRD does not stop the
+// others from being removed; the errors are joined.
+//
+// It does not check for a live OLM install of these CRDs elsewhere in the
+// cluster. If there is one, OLM recreates its ClusterRoles on its next sync,
+// and removing them meanwhile only removes the aggregated access.
 func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context) ([]string, error) {
-	liveOwned, err := c.liveOLMOwnedCRDVersions(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	var deleted []string
 	var errs []error
 	for _, entry := range staleOLMCRDVersions {
-		var versions []string
-		for _, version := range entry.versions {
-			if liveOwned[entry.crd][version] {
-				c.logger.V(1).Info("CRD version still owned by a live OLM CSV, keeping its ClusterRoles", "crd", entry.crd, "version", version)
-				continue
-			}
-			versions = append(versions, version)
-		}
-		if len(versions) == 0 {
-			continue
-		}
-
 		crd, err := c.client.Resource(crdGVR).Get(ctx, entry.crd, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -150,7 +91,7 @@ func (c *OLMCleaner) removeStaleOLMClusterRoles(ctx context.Context) ([]string, 
 			continue
 		}
 
-		for _, name := range staleOLMClusterRoleNames(entry.crd, versions) {
+		for _, name := range staleOLMClusterRoleNames(entry.crd, entry.versions) {
 			removed, err := c.deleteOLMGeneratedClusterRole(ctx, name, crd)
 			if err != nil {
 				errs = append(errs, err)

@@ -115,10 +115,20 @@ func TestKuadrantAdmissionPolicy_RestoresDrift(t *testing.T) {
 }
 
 func TestKuadrantAdmissionPolicy_RecreatesDeletedBinding(t *testing.T) {
-	c := admissionPolicyClientBuilder(t).WithObjects(desiredKuadrantAdmissionPolicy()).Build()
+	c := admissionPolicyClientBuilder(t).Build()
+	r := admissionPolicyRunnable(c, false)
+	if err := r.reconcile(context.Background()); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
 
-	if err := admissionPolicyRunnable(c, false).reconcile(context.Background()); err != nil {
-		t.Fatalf("reconcile: %v", err)
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+	binding.SetName(KuadrantAdmissionPolicyName)
+	if err := c.Delete(context.Background(), binding); err != nil {
+		t.Fatalf("deleting binding: %v", err)
+	}
+
+	if err := r.reconcile(context.Background()); err != nil {
+		t.Fatalf("reconcile after deletion: %v", err)
 	}
 	getAdmissionPolicy(t, c)
 }

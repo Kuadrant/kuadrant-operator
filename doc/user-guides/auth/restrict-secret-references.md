@@ -33,7 +33,7 @@ Only AuthPolicies in the trusted namespaces may use the fields above. Always inc
 The admission policy does not touch existing resources. List the AuthPolicies outside the trusted namespaces that already use the fields above, replacing the namespaces in `trusted`:
 
 ```sh
-kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gateway-system" '
+policies=$(kubectl get authpolicies -A -o json) && printf '%s\n' "$policies" | jq -r --arg trusted "kuadrant-system,gateway-system" '
   ($trusted | split(",")) as $t
   | [ "authentication.*.oauth2Introspection.credentialsRef",
       "authentication.*.apiKey.allNamespaces",
@@ -61,6 +61,8 @@ kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gatew
     | length > 0)
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
+
+If `kubectl get` fails, the command stops with its error instead of printing an empty list.
 
 Review each result. An AuthPolicy can only target a Gateway or route in its own namespace, so a rule you want to keep cannot simply be moved to a trusted namespace. Either add its namespace to the trusted namespaces, if it meets the condition in step 1, or rewrite the rule without the Secret reference. You remove the AuthPolicies you did not expect in [step 5](#5-remove-unexpected-authpolicies), once the admission policy is in place.
 
@@ -170,7 +172,7 @@ Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secre
 Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig, replacing `kuadrant-system` with your Kuadrant namespace:
 
 ```sh
-authconfigs=$(kubectl get authconfigs -n kuadrant-system -o yaml) && grep -c 'https://unexpected.example.com' <<<"$authconfigs"
+authconfigs=$(kubectl get authconfigs -n kuadrant-system -o yaml) && printf '%s\n' "$authconfigs" | grep -c 'https://unexpected.example.com'
 ```
 
 It should print `0`. If `kubectl get` fails, nothing is printed.
@@ -180,11 +182,11 @@ It should print `0`. If `kubectl get` fails, nothing is printed.
 In a namespace that is not trusted, for example `default`, a server-side dry run of an AuthPolicy with a `sharedSecretRef` is rejected. A dry run creates nothing:
 
 ```sh
-kubectl apply --dry-run=server -f - <<'EOF'
+kubectl create --dry-run=server -f - <<'EOF'
 apiVersion: kuadrant.io/v1
 kind: AuthPolicy
 metadata:
-  name: test
+  generateName: secret-ref-test-
   namespace: default
 spec:
   targetRef:

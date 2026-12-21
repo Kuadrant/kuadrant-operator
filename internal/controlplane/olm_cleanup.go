@@ -154,14 +154,19 @@ func (c *OLMCleaner) Cleanup(ctx context.Context) OLMCleanupResult {
 
 	c.cleaned = true
 
+	rolesSummary := ""
+	if len(deletedRoles) > 0 {
+		rolesSummary = fmt.Sprintf("; removed %d stale OLM ClusterRole(s): %s", len(deletedRoles), strings.Join(deletedRoles, ", "))
+	}
+
 	if len(errs) > 0 {
-		return OLMCleanupResult{Error: fmt.Sprintf("partial cleanup: %s", strings.Join(errs, "; "))}
+		return OLMCleanupResult{Error: fmt.Sprintf("partial cleanup: %s%s", strings.Join(errs, "; "), rolesSummary)}
 	}
 	if !olmInstalled {
-		return OLMCleanupResult{Summary: "OLM not detected, no migration needed"}
+		return OLMCleanupResult{Summary: "OLM not detected, no migration needed" + rolesSummary}
 	}
 	return OLMCleanupResult{
-		Summary:    fmt.Sprintf("migrated %d component(s) off OLM", cleanedCount),
+		Summary:    fmt.Sprintf("migrated %d component(s) off OLM", cleanedCount) + rolesSummary,
 		Components: results,
 	}
 }

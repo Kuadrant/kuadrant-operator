@@ -2,6 +2,18 @@
 
 ## kuadrant
 
+Creating a Kuadrant resource requires permission to create Kuadrant resources in all namespaces, granted through a ClusterRoleBinding. The operator enforces this with the `kuadrant-restrict-kuadrant-creation` ValidatingAdmissionPolicy and binding, which it creates at startup (retrying until it succeeds) and restores if they are changed or deleted. Namespace admins and editors who can create Kuadrant resources only through a RoleBinding are denied. Existing Kuadrant resources and updates to them are not affected.
+
+This requires the API server to serve `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy (Kubernetes 1.30 or newer). If it does not, the operator logs this and Kuadrant creation is not restricted.
+
+To turn the policy off, set the `DISABLE_KUADRANT_ADMISSION_POLICY` environment variable to `true` on the operator Deployment (for OLM installs, in the Subscription's `spec.config.env`). The operator then removes the policy and its binding.
+
+The operator does not remove the policy when it is uninstalled or downgraded to a version without it. If you want Kuadrant creation unrestricted after that, delete the policy once the new operator version is running, or once the operator is gone:
+
+```sh
+kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy kuadrant-restrict-kuadrant-creation
+```
+
 | **Field** | **Type**                          | **Required** | **Description**                      |
 |-----------|-----------------------------------|:------------:|--------------------------------------|
 | `spec`    | [KuadrantSpec](#kuadrantspec)     |      No      | Blank specification                  |

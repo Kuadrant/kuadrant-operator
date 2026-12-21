@@ -5,7 +5,9 @@ package controlplane
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -201,5 +203,44 @@ func TestNewKuadrantAdmissionPolicyRunnable_DisableEnv(t *testing.T) {
 				t.Fatalf("value %q: disabled = %v, want %v", tt.value, r.disabled, tt.disabled)
 			}
 		})
+	}
+}
+
+func TestKuadrantAdmissionPolicy_StartRetriesAfterFailure(t *testing.T) {
+	var failures atomic.Int32
+	c := admissionPolicyClientBuilder(t).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if failures.Add(1) <= 2 {
+				return errors.New("transient")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &KuadrantAdmissionPolicyRunnable{client: c, logger: logr.Discard(), interval: time.Hour, retryBackoff: time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = r.Start(ctx)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := c.Get(context.Background(), client.ObjectKey{Name: KuadrantAdmissionPolicyName}, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{})
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("policy not created after transient failures: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after the context was cancelled")
 	}
 }

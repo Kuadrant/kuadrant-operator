@@ -8,7 +8,7 @@ This requires the API server to serve `admissionregistration.k8s.io/v1` Validati
 
 To turn the policy off, set the `DISABLE_KUADRANT_ADMISSION_POLICY` environment variable to `true` on the operator Deployment (for OLM installs, in the Subscription's `spec.config.env`). The operator then removes the policy and its binding.
 
-The operator does not remove the policy when it is uninstalled. After uninstalling, delete it:
+The operator does not remove the policy when it is uninstalled or downgraded to a version without it. If you want Kuadrant creation unrestricted after that, delete the policy once the new operator version is running, or once the operator is gone:
 
 ```sh
 kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy kuadrant-restrict-kuadrant-creation

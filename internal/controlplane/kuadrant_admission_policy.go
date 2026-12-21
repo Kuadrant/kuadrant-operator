@@ -12,7 +12,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/env"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +29,7 @@ const (
 	EnvDisableKuadrantAdmissionPolicy = "DISABLE_KUADRANT_ADMISSION_POLICY"
 
 	kuadrantAdmissionPolicyResyncInterval = 5 * time.Minute
+	kuadrantAdmissionPolicyRetryBackoff   = time.Second
 )
 
 // KuadrantAdmissionPolicyRunnable keeps a ValidatingAdmissionPolicy in place that
@@ -45,25 +45,47 @@ type KuadrantAdmissionPolicyRunnable struct {
 	client   client.Client
 	logger   logr.Logger
 	interval time.Duration
-	disabled bool
+	// retryBackoff is the first delay after a failed reconcile; it doubles on
+	// each further failure, up to interval.
+	retryBackoff time.Duration
+	disabled     bool
 }
 
 func NewKuadrantAdmissionPolicyRunnable(c client.Client, logger logr.Logger) *KuadrantAdmissionPolicyRunnable {
 	return &KuadrantAdmissionPolicyRunnable{
-		client:   c,
-		logger:   logger.WithName("kuadrant-admission-policy"),
-		interval: kuadrantAdmissionPolicyResyncInterval,
-		disabled: strings.EqualFold(strings.TrimSpace(env.GetString(EnvDisableKuadrantAdmissionPolicy, "")), "true"),
+		client:       c,
+		logger:       logger.WithName("kuadrant-admission-policy"),
+		interval:     kuadrantAdmissionPolicyResyncInterval,
+		retryBackoff: kuadrantAdmissionPolicyRetryBackoff,
+		disabled:     strings.EqualFold(strings.TrimSpace(env.GetString(EnvDisableKuadrantAdmissionPolicy, "")), "true"),
 	}
 }
 
+// Start reconciles every interval. After a failure it retries sooner, so a
+// transient API error does not leave the policy missing for a whole interval.
 func (r *KuadrantAdmissionPolicyRunnable) Start(ctx context.Context) error {
-	wait.UntilWithContext(ctx, func(ctx context.Context) {
-		if err := r.reconcile(ctx); err != nil && ctx.Err() == nil {
-			r.logger.Error(err, "failed to reconcile the Kuadrant admission policy")
+	backoff := r.retryBackoff
+	for {
+		delay := r.interval
+		if err := r.reconcile(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			r.logger.Error(err, "failed to reconcile the Kuadrant admission policy, retrying", "after", backoff.String())
+			delay = backoff
+			backoff = min(backoff*2, r.interval)
+		} else {
+			backoff = r.retryBackoff
 		}
-	}, r.interval)
-	return nil
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
 }
 
 func (r *KuadrantAdmissionPolicyRunnable) NeedLeaderElection() bool {

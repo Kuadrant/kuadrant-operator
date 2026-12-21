@@ -35,13 +35,29 @@ The admission policy does not touch existing resources. List the AuthPolicies ou
 ```sh
 kubectl get authpolicies -A -o json | jq -r --arg trusted "kuadrant-system,gateway-system" '
   ($trusted | split(",")) as $t
+  | [ "authentication.*.oauth2Introspection.credentialsRef",
+      "authentication.*.apiKey.allNamespaces",
+      "authentication.*.x509.allNamespaces",
+      "metadata.*.http.sharedSecretRef",
+      "metadata.*.http.oauth2.clientSecretRef",
+      "metadata.*.uma.credentialsRef",
+      "authorization.*.opa.externalPolicy.sharedSecretRef",
+      "authorization.*.opa.externalPolicy.oauth2.clientSecretRef",
+      "authorization.*.spicedb.sharedSecretRef",
+      "response.success.headers.*.wristband.signingKeyRefs",
+      "response.success.filters.*.wristband.signingKeyRefs",
+      "callbacks.*.http.sharedSecretRef",
+      "callbacks.*.http.oauth2.clientSecretRef" ] as $covered
   | .items[]
   | select(.metadata.namespace as $ns | $t | index($ns) | not)
-  | select([.spec | paths as $p | getpath($p) as $v | $p[-1] as $k
-      | select((($k == "credentialsRef" or $k == "sharedSecretRef" or $k == "clientSecretRef")
-                and ($v | type == "object" and has("name")))
-            or ($k == "signingKeyRefs" and ($v | type == "array" and length > 0))
-            or ($k == "allNamespaces" and ($p[-2] == "apiKey" or $p[-2] == "x509") and $v == true))]
+  | select([.spec | paths as $p | getpath($p) as $v
+      | (if $p[0] == "rules" then $p[1:]
+         elif ($p[0] == "defaults" or $p[0] == "overrides") and $p[1] == "rules" then $p[2:]
+         else [] end) as $r
+      | (if $r[0] == "response" then $r[0:3] + ["*"] + $r[4:] else $r[0:1] + ["*"] + $r[2:] end
+         | map(tostring) | join(".")) as $field
+      | select(($covered | index($field))
+          and (($v | type == "object" and has("name")) or ($v | type == "array" and length > 0) or $v == true))]
     | length > 0)
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
@@ -154,23 +170,22 @@ Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secre
 Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig, replacing `kuadrant-system` with your Kuadrant namespace:
 
 ```sh
-kubectl get authconfigs -n kuadrant-system -o yaml | grep -c 'https://unexpected.example.com'
+authconfigs=$(kubectl get authconfigs -n kuadrant-system -o yaml) && grep -c 'https://unexpected.example.com' <<<"$authconfigs"
 ```
 
-It should print `0`.
+It should print `0`. If `kubectl get` fails, nothing is printed.
 
 ## 6. Verify
 
-In a namespace that is not trusted, a server-side dry run of an AuthPolicy with a `sharedSecretRef` is rejected:
+In a namespace that is not trusted, for example `default`, a server-side dry run of an AuthPolicy with a `sharedSecretRef` is rejected. A dry run creates nothing:
 
 ```sh
-kubectl create namespace secret-ref-test
 kubectl apply --dry-run=server -f - <<'EOF'
 apiVersion: kuadrant.io/v1
 kind: AuthPolicy
 metadata:
   name: test
-  namespace: secret-ref-test
+  namespace: default
 spec:
   targetRef:
     group: gateway.networking.k8s.io
@@ -186,8 +201,7 @@ spec:
             key: token
 EOF
 # Error from server (Forbidden): ... ValidatingAdmissionPolicy 'authpolicy-secret-references' with binding
-# 'authpolicy-secret-references' denied request: AuthPolicies in namespace secret-ref-test cannot reference Secrets by name ...
-kubectl delete namespace secret-ref-test
+# 'authpolicy-secret-references' denied request: AuthPolicies in namespace default cannot reference Secrets by name ...
 ```
 
 The same AuthPolicy in a trusted namespace is accepted.

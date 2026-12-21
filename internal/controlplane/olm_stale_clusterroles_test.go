@@ -37,7 +37,7 @@ func olmClusterRole(name string, owner *unstructured.Unstructured) *unstructured
 		"rbac.authorization.k8s.io/aggregate-to-" + suffix: "true",
 	}, []interface{}{map[string]interface{}{
 		"apiVersion": "apiextensions.k8s.io/v1",
-		"kind":       "CustomResourceDefinition",
+		"kind":       "customresourcedefinition", // as OLM writes it
 		"name":       owner.GetName(),
 		"uid":        string(owner.GetUID()),
 	}})
@@ -57,10 +57,28 @@ func clusterRoleExists(t *testing.T, cleaner *OLMCleaner, name string) bool {
 	return false
 }
 
+// testCSV builds a CSV in namespace that owns the given "crd/version" pairs.
+func testCSV(namespace, name string, labels map[string]string, owned ...string) *unstructured.Unstructured {
+	var crds []interface{}
+	for _, o := range owned {
+		crd, version, _ := strings.Cut(o, "/")
+		crds = append(crds, map[string]interface{}{"name": crd, "version": version, "kind": "X"})
+	}
+	csv := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "operators.coreos.com/v1alpha1",
+		"kind":       "ClusterServiceVersion",
+		"metadata":   map[string]interface{}{"name": name, "namespace": namespace},
+		"spec":       map[string]interface{}{"customresourcedefinitions": map[string]interface{}{"owned": crds}},
+	}}
+	csv.SetLabels(labels)
+	return csv
+}
+
 func newStaleRolesCleaner(objs ...runtime.Object) *OLMCleaner {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		crdGVR:         "CustomResourceDefinitionList",
 		clusterRoleGVR: "ClusterRoleList",
+		csvGVR:         "ClusterServiceVersionList",
 	}, objs...)
 	return &OLMCleaner{client: client, namespace: "kuadrant-system", logger: logr.Discard()}
 }
@@ -111,11 +129,7 @@ func TestRemoveStaleOLMClusterRoles(t *testing.T) {
 	objs = append(objs, crdView, notOLM, kuadrantPolicyRole, wrongOwner)
 
 	cleaner := newStaleRolesCleaner(objs...)
-	olmManaged, err := cleaner.olmManagedStaleRoleCRDs(context.Background())
-	if err != nil {
-		t.Fatalf("olmManagedStaleRoleCRDs: %v", err)
-	}
-	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background(), olmManaged, nil)
+	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background())
 	if err != nil {
 		t.Fatalf("removeStaleOLMClusterRoles: %v", err)
 	}
@@ -138,52 +152,95 @@ func TestRemoveStaleOLMClusterRoles(t *testing.T) {
 	}
 }
 
-func TestRemoveStaleOLMClusterRoles_CRDsManagedByOLM(t *testing.T) {
-	crds := map[string]func() *unstructured.Unstructured{
-		"OLM label": func() *unstructured.Unstructured {
-			return staleTestCRD("authorinos.operator.authorino.kuadrant.io", map[string]string{"operators.coreos.com/authorino-operator.openshift-operators": ""})
-		},
-		"CSV ownerReference": func() *unstructured.Unstructured {
-			crd := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
-			crd.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "operators.coreos.com/v1alpha1", Kind: "ClusterServiceVersion", Name: "authorino-operator.v0.25.6", UID: "csv"}})
-			return crd
-		},
-	}
-	for name, newCRD := range crds {
-		for _, tt := range []struct {
-			retired    map[string]bool
-			wantDelete bool
-		}{
-			{retired: nil, wantDelete: false},                                        // live OLM install: keep
-			{retired: map[string]bool{"dns-operator": true}, wantDelete: false},      // another package retired: keep
-			{retired: map[string]bool{"authorino-operator": true}, wantDelete: true}, // retired in this run: delete
-		} {
-			t.Run(fmt.Sprintf("%s, retired %v", name, tt.retired), func(t *testing.T) {
-				crd := newCRD()
-				role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-edit", crd)
-				cleaner := newStaleRolesCleaner(crd, role)
-				olmManaged, err := cleaner.olmManagedStaleRoleCRDs(context.Background())
-				if err != nil {
-					t.Fatalf("olmManagedStaleRoleCRDs: %v", err)
-				}
-				if !olmManaged[crd.GetName()] {
-					t.Fatal("CRD not detected as managed by OLM")
-				}
-				deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background(), olmManaged, tt.retired)
-				if err != nil {
-					t.Fatalf("removeStaleOLMClusterRoles: %v", err)
-				}
-				if exists := clusterRoleExists(t, cleaner, role.GetName()); exists == tt.wantDelete {
-					t.Fatalf("deleted = %v, ClusterRole exists = %v, want deleted = %v", deleted, exists, tt.wantDelete)
-				}
-			})
+func TestIsOwnedBy_AcceptsBothOwnerKindSpellings(t *testing.T) {
+	crd := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
+	for _, kind := range []string{"customresourcedefinition", "CustomResourceDefinition"} {
+		role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-edit", crd)
+		role.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apiextensions.k8s.io/v1", Kind: kind, Name: crd.GetName(), UID: crd.GetUID()}})
+		if !isOwnedBy(role, crd) {
+			t.Errorf("owner kind %q not accepted", kind)
 		}
+	}
+}
+
+func TestRemoveStaleOLMClusterRoles_LiveCSVs(t *testing.T) {
+	const (
+		authorinosEdit  = "authorinos.operator.authorino.kuadrant.io-v1beta1-edit"
+		authconfigsV1b1 = "authconfigs.authorino.kuadrant.io-v1beta1-edit"
+		authconfigsV1b3 = "authconfigs.authorino.kuadrant.io-v1beta3-edit"
+	)
+	deleting := func(csv *unstructured.Unstructured) *unstructured.Unstructured {
+		now := metav1.Now()
+		csv.SetDeletionTimestamp(&now)
+		csv.SetFinalizers([]string{"operators.coreos.com/csv-cleanup"})
+		return csv
+	}
+	for _, tt := range []struct {
+		name string
+		csvs []runtime.Object
+		kept []string
+	}{
+		{name: "no CSV", kept: nil},
+		{
+			name: "original CSV in another namespace keeps the versions it owns",
+			csvs: []runtime.Object{testCSV("other-ns", "authorino-operator.v0.25.6", nil,
+				"authorinos.operator.authorino.kuadrant.io/v1beta1", "authconfigs.authorino.kuadrant.io/v1beta3")},
+			kept: []string{authorinosEdit, authconfigsV1b3},
+		},
+		{
+			name: "a copied CSV does not keep them",
+			csvs: []runtime.Object{testCSV("kuadrant-system", "authorino-operator.v0.25.6", map[string]string{olmCopiedCSVLabel: "other-ns"},
+				"authorinos.operator.authorino.kuadrant.io/v1beta1")},
+			kept: nil,
+		},
+		{
+			name: "a CSV being deleted does not keep them",
+			csvs: []runtime.Object{deleting(testCSV("kuadrant-system", "authorino-operator.v0.25.6", nil,
+				"authorinos.operator.authorino.kuadrant.io/v1beta1"))},
+			kept: nil,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			authorinos := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
+			authconfigs := staleTestCRD("authconfigs.authorino.kuadrant.io", nil)
+			objs := append([]runtime.Object{authorinos, authconfigs,
+				olmClusterRole(authorinosEdit, authorinos),
+				olmClusterRole(authconfigsV1b1, authconfigs),
+				olmClusterRole(authconfigsV1b3, authconfigs),
+			}, tt.csvs...)
+			cleaner := newStaleRolesCleaner(objs...)
+			if _, err := cleaner.removeStaleOLMClusterRoles(context.Background()); err != nil {
+				t.Fatalf("removeStaleOLMClusterRoles: %v", err)
+			}
+			for _, name := range []string{authorinosEdit, authconfigsV1b1, authconfigsV1b3} {
+				if want := slices.Contains(tt.kept, name); clusterRoleExists(t, cleaner, name) != want {
+					t.Errorf("ClusterRole %s exists = %v, want %v", name, !want, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoveStaleOLMClusterRoles_CSVListError(t *testing.T) {
+	authorinos := staleTestCRD("authorinos.operator.authorino.kuadrant.io", nil)
+	role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-edit", authorinos)
+	cleaner := newStaleRolesCleaner(authorinos, role)
+	cleaner.client.(*dynamicfake.FakeDynamicClient).PrependReactor("list", "clusterserviceversions", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(csvGVR.GroupResource(), "", fmt.Errorf("RBAC: access denied"))
+	})
+
+	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background())
+	if err == nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("err = %v, want the Forbidden error", err)
+	}
+	if len(deleted) != 0 || !clusterRoleExists(t, cleaner, role.GetName()) {
+		t.Fatalf("deleted = %v; nothing may be deleted when the CSVs cannot be listed", deleted)
 	}
 }
 
 func TestRemoveStaleOLMClusterRoles_NothingToDo(t *testing.T) {
 	cleaner := newStaleRolesCleaner()
-	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background(), nil, nil)
+	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background())
 	if err != nil || len(deleted) != 0 {
 		t.Fatalf("deleted = %v, err = %v; want nothing", deleted, err)
 	}
@@ -233,11 +290,7 @@ func TestCleanup_RemovesStaleOLMClusterRolesAfterMigration(t *testing.T) {
 	authorinos := newOwnedObj(crdGVR, "CustomResourceDefinition", "authorinos.operator.authorino.kuadrant.io", "", olmLabels, csvRef)
 	authorinos.SetUID("uid-authorinos")
 	role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-admin", authorinos)
-	csv := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "operators.coreos.com/v1alpha1",
-		"kind":       "ClusterServiceVersion",
-		"metadata":   map[string]interface{}{"name": "authorino-operator.v0.25.6", "namespace": "kuadrant-system"},
-	}}
+	csv := testCSV("kuadrant-system", "authorino-operator.v0.25.6", nil, "authorinos.operator.authorino.kuadrant.io/v1beta1")
 
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		deploymentGVR:   "DeploymentList",
@@ -299,47 +352,97 @@ func TestCleanup_RemovesStaleOLMClusterRolesWithoutOLM(t *testing.T) {
 	}
 }
 
+func olmCleanerForTest(client *dynamicfake.FakeDynamicClient) *OLMCleaner {
+	return &OLMCleaner{
+		client:    client,
+		namespace: "kuadrant-system",
+		logger:    logr.Discard(),
+		discovery: &fakeOLMDiscovery{FakeDiscovery: &fake.FakeDiscovery{}, resources: []*metav1.APIResourceList{{GroupVersion: "operators.coreos.com/v1alpha1"}}},
+	}
+}
+
 // TestCleanup_KeepsClusterRolesOfLiveOLMInstallInAnotherNamespace covers a
 // separate, live OLM install of authorino-operator outside the operator
 // namespace. migrateAuthorinoOperator strips the shared CRDs' OLM metadata but
-// does not retire that CSV, so its ClusterRoles must be kept.
+// does not retire that CSV, so its ClusterRoles must be kept, also on the next
+// start-up, when the CRD no longer carries OLM metadata.
 func TestCleanup_KeepsClusterRolesOfLiveOLMInstallInAnotherNamespace(t *testing.T) {
 	olmLabels := map[string]string{"olm.owner": "authorino-operator.v0.25.6", "olm.owner.kind": "ClusterServiceVersion", "operators.coreos.com/authorino-operator.other-ns": ""}
 	authorinos := newOwnedObj(crdGVR, "CustomResourceDefinition", "authorinos.operator.authorino.kuadrant.io", "", olmLabels, nil)
 	authorinos.SetUID("uid-authorinos")
 	role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-admin", authorinos)
-	csv := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "operators.coreos.com/v1alpha1",
-		"kind":       "ClusterServiceVersion",
-		"metadata":   map[string]interface{}{"name": "authorino-operator.v0.25.6", "namespace": "other-ns"},
-	}}
+	csv := testCSV("other-ns", "authorino-operator.v0.25.6", nil, "authorinos.operator.authorino.kuadrant.io/v1beta1")
 	// OLM copies a CSV installed for all namespaces into each of them, with
 	// the same name. Deleting the copy does not retire the package.
-	copiedCSV := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "operators.coreos.com/v1alpha1",
-		"kind":       "ClusterServiceVersion",
-		"metadata": map[string]interface{}{
-			"name":      "authorino-operator.v0.25.6",
-			"namespace": "kuadrant-system",
-			"labels":    map[string]interface{}{olmCopiedCSVLabel: "other-ns"},
-		},
-	}}
-	cleaner := &OLMCleaner{
-		client:    cleanupTestClient(authorinos, role, csv, copiedCSV),
-		namespace: "kuadrant-system",
-		logger:    logr.Discard(),
-		discovery: &fakeOLMDiscovery{FakeDiscovery: &fake.FakeDiscovery{}, resources: []*metav1.APIResourceList{{GroupVersion: "operators.coreos.com/v1alpha1"}}},
+	copiedCSV := testCSV("kuadrant-system", "authorino-operator.v0.25.6", map[string]string{olmCopiedCSVLabel: "other-ns"}, "authorinos.operator.authorino.kuadrant.io/v1beta1")
+	client := cleanupTestClient(authorinos, role, csv, copiedCSV)
+
+	for startup := 1; startup <= 2; startup++ {
+		cleaner := olmCleanerForTest(client)
+		if result := cleaner.Cleanup(context.Background()); result.Error != "" {
+			t.Fatalf("start-up %d: Cleanup error: %s", startup, result.Error)
+		}
+		if !clusterRoleExists(t, cleaner, role.GetName()) {
+			t.Fatalf("start-up %d: ClusterRole of a live OLM install in another namespace was deleted", startup)
+		}
+		if _, err := client.Resource(csvGVR).Namespace("kuadrant-system").Get(context.Background(), copiedCSV.GetName(), metav1.GetOptions{}); err != nil {
+			t.Errorf("start-up %d: copied CSV was deleted: %v", startup, err)
+		}
 	}
+}
+
+// TestCleanup_KeepsClusterRolesWhenCSVDeletionFails covers a migration whose CSV
+// deletion fails: the CSV stays live, so its ClusterRoles are kept on this and
+// the next start-up.
+func TestCleanup_KeepsClusterRolesWhenCSVDeletionFails(t *testing.T) {
+	olmLabels := map[string]string{"olm.owner": "authorino-operator.v0.25.6", "olm.owner.kind": "ClusterServiceVersion", "operators.coreos.com/authorino-operator.kuadrant-system": ""}
+	authorinos := newOwnedObj(crdGVR, "CustomResourceDefinition", "authorinos.operator.authorino.kuadrant.io", "", olmLabels, nil)
+	authorinos.SetUID("uid-authorinos")
+	role := olmClusterRole("authorinos.operator.authorino.kuadrant.io-v1beta1-admin", authorinos)
+	csv := testCSV("kuadrant-system", "authorino-operator.v0.25.6", nil, "authorinos.operator.authorino.kuadrant.io/v1beta1")
+	client := cleanupTestClient(authorinos, role, csv)
+	client.PrependReactor("delete", "clusterserviceversions", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(csvGVR.GroupResource(), action.(k8stesting.DeleteAction).GetName(), fmt.Errorf("RBAC: access denied"))
+	})
+
+	for startup := 1; startup <= 2; startup++ {
+		cleaner := olmCleanerForTest(client)
+		if result := cleaner.Cleanup(context.Background()); !strings.Contains(result.Error, "authorino-operator") {
+			t.Fatalf("start-up %d: Cleanup error = %q, want the failed CSV deletion", startup, result.Error)
+		}
+		if !clusterRoleExists(t, cleaner, role.GetName()) {
+			t.Fatalf("start-up %d: ClusterRole deleted while its CSV is still live", startup)
+		}
+	}
+}
+
+// TestCleanup_CRDReadErrorKeepsOnlyThatCRDsClusterRoles covers a CRD that
+// cannot be read: its ClusterRoles are kept, the others are still removed, and
+// the error is reported.
+func TestCleanup_CRDReadErrorKeepsOnlyThatCRDsClusterRoles(t *testing.T) {
+	authconfigs := staleTestCRD("authconfigs.authorino.kuadrant.io", nil)
+	dnsrecords := staleTestCRD("dnsrecords.kuadrant.io", nil)
+	authconfigsRole := olmClusterRole("authconfigs.authorino.kuadrant.io-v1beta3-admin", authconfigs)
+	dnsRole := olmClusterRole("dnsrecords.kuadrant.io-v1alpha1-admin", dnsrecords)
+	client := cleanupTestClient(authconfigs, dnsrecords, authconfigsRole, dnsRole)
+	client.PrependReactor("get", "customresourcedefinitions", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if name := action.(k8stesting.GetAction).GetName(); name == authconfigs.GetName() {
+			return true, nil, apierrors.NewServiceUnavailable("etcd timeout")
+		}
+		return false, nil, nil
+	})
+	cleaner := olmCleanerForTest(client)
 
 	result := cleaner.Cleanup(context.Background())
-	if result.Error != "" {
-		t.Fatalf("Cleanup error: %s", result.Error)
+
+	if !strings.Contains(result.Error, authconfigs.GetName()) {
+		t.Errorf("Cleanup error = %q, want it to name %s", result.Error, authconfigs.GetName())
 	}
-	if !clusterRoleExists(t, cleaner, role.GetName()) {
-		t.Fatal("ClusterRole of a live OLM install in another namespace was deleted")
+	if !clusterRoleExists(t, cleaner, authconfigsRole.GetName()) {
+		t.Error("ClusterRole of the unreadable CRD was deleted")
 	}
-	if _, err := cleaner.client.Resource(csvGVR).Namespace("kuadrant-system").Get(context.Background(), copiedCSV.GetName(), metav1.GetOptions{}); err != nil {
-		t.Errorf("copied CSV was deleted: %v", err)
+	if clusterRoleExists(t, cleaner, dnsRole.GetName()) {
+		t.Error("unrelated stale ClusterRole was kept")
 	}
 }
 
@@ -387,11 +490,6 @@ func TestRemoveStaleOLMClusterRoles_ErrorsDoNotStopTheRest(t *testing.T) {
 		return false, nil, nil
 	})
 
-	// The snapshot runs before the failure starts, as in Cleanup.
-	olmManaged, err := cleaner.olmManagedStaleRoleCRDs(context.Background())
-	if err != nil {
-		t.Fatalf("olmManagedStaleRoleCRDs: %v", err)
-	}
 	client.PrependReactor("get", "customresourcedefinitions", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		if name := action.(k8stesting.GetAction).GetName(); name == authconfigs.GetName() {
 			return true, nil, forbidden(crdGVR.GroupResource(), name)
@@ -399,7 +497,7 @@ func TestRemoveStaleOLMClusterRoles_ErrorsDoNotStopTheRest(t *testing.T) {
 		return false, nil, nil
 	})
 
-	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background(), olmManaged, nil)
+	deleted, err := cleaner.removeStaleOLMClusterRoles(context.Background())
 
 	if err == nil {
 		t.Fatal("expected an error")

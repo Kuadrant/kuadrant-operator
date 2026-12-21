@@ -20,8 +20,9 @@ API key and client certificate authentication without `allNamespaces` select Sec
 
 ## Prerequisites
 
-- **Kubernetes 1.30 or newer**, where ValidatingAdmissionPolicy is generally available (`admissionregistration.k8s.io/v1`).
+- **Kubernetes 1.30 or newer** (OpenShift 4.17 or newer), where ValidatingAdmissionPolicy is generally available (`admissionregistration.k8s.io/v1`).
 - Permission to create cluster-scoped `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` resources.
+- `kubectl` and `jq`, for the audit command in step 2.
 
 ## 1. Choose the trusted namespaces
 
@@ -150,11 +151,13 @@ To change the trusted namespaces later, edit this binding. No restart is needed.
 
 Run the command from [step 2](#2-find-existing-authpolicies-that-reference-secrets) again. It now also lists any AuthPolicy created or changed between the first audit and the binding; the admission policy does not reject those afterwards. Delete the AuthPolicies you did not expect.
 
-Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig:
+Then rotate the Secrets they referenced, but only after Kuadrant has removed their rules from the AuthConfigs in the Kuadrant namespace. Kuadrant updates the AuthConfigs after the AuthPolicy is deleted, and, until then, a rule that sends a Secret to an endpoint keeps sending the new value. For example, check that the rule's URL no longer appears in any AuthConfig, replacing `kuadrant-system` with your Kuadrant namespace:
 
 ```sh
 kubectl get authconfigs -n kuadrant-system -o yaml | grep -c 'https://unexpected.example.com'
 ```
+
+It should print `0`.
 
 ## 6. Verify
 

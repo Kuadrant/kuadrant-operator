@@ -6,9 +6,9 @@ Based on: https://hackmd.io/_1k6eLCNR2eb9RoSzOZetg
 
 ## Introduction
 
-The [current RateLimitPolicy CRD](https://github.com/Kuadrant/kuadrant-operator/blob/fa2b52967409b7c4ea2c2e3412ecf80a8ad2b802/apis/apim/v1alpha1/ratelimitpolicy_types.go#L132) already implements a `targetRef` with a reference to [Gateway API's HTTPRoute](https://gateway-api.sigs.k8s.io/v1alpha2/references/spec/#gateway.networking.k8s.io/v1alpha2.HTTPRoute). This doc  captures the design and some implementation details of allowing the `targetRef` to reference a [Gateway API's Gateway](https://gateway-api.sigs.k8s.io/v1alpha2/references/spec/#gateway.networking.k8s.io/v1alpha2.Gateway).
+The [current RateLimitPolicy CRD](https://github.com/Kuadrant/kuadrant-operator/blob/fa2b52967409b7c4ea2c2e3412ecf80a8ad2b802/apis/apim/v1alpha1/ratelimitpolicy_types.go#L132) already implements a `targetRef` with a reference to [Gateway API's HTTPRoute](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/). This doc  captures the design and some implementation details of allowing the `targetRef` to reference a [Gateway API's Gateway](https://gateway-api.sigs.k8s.io/reference/api-types/gateway/).
 
-Having in place this HTTPRoute - Gateway hierarchy, we are also considering to apply [Policy Attachment's](https://gateway-api.sigs.k8s.io/v1alpha2/references/policy-attachment/) defaults/overrides approach to the RateLimitPolicy CRD. But for now, it will only be about targeting the Gateway resource.
+Having in place this HTTPRoute - Gateway hierarchy, we are also considering to apply [Policy Attachment's](https://gateway-api.sigs.k8s.io/reference/api-types/policy/) defaults/overrides approach to the RateLimitPolicy CRD. But for now, it will only be about targeting the Gateway resource.
 
 ![](../images/rlp-gateway-target.png)
 
@@ -139,8 +139,8 @@ limit policies that apply for each gateway, including RLP targeting HTTPRoutes a
 #### "VirtualHosting" RateLimitPolicies
 
 Rate limit policies are scoped by the domains defined at the referenced HTTPRoute's
-[hostnames](https://gateway-api.sigs.k8s.io/v1alpha2/references/spec/#gateway.networking.k8s.io/v1alpha2.HTTPRouteSpec)
-and Gateway's Listener's [Hostname](https://gateway-api.sigs.k8s.io/v1alpha2/references/spec/#gateway.networking.k8s.io%2fv1alpha2.Listener).
+[hostnames](https://gateway-api.sigs.k8s.io/reference/api-types/httproute/)
+and Gateway's Listener's [Hostname](https://gateway-api.sigs.k8s.io/reference/api-types/gateway/).
 
 #### Multiple HTTPRoutes with the same hostname
 

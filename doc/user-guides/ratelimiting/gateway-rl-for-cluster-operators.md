@@ -1,12 +1,12 @@
 # Gateway Rate Limiting for Cluster Operators
 
-For more info on the different personas see [Gateway API](https://gateway-api.sigs.k8s.io/concepts/roles-and-personas/#key-roles-and-personas) 
+For more info on the different personas see [Gateway API](https://gateway-api.sigs.k8s.io/docs/concepts/roles-and-personas/#key-roles-and-personas)
 
 This tutorial walks you through an example of how to configure rate limiting for all routes attached to a specific ingress gateway.
 
 ## Prerequisites
 
-- Kubernetes cluster with Kuadrant operator installed. See our [Getting Started](/latest/getting-started) guide for more information.
+- Kubernetes cluster with Kuadrant operator installed. See our [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide for more information.
 - [kubectl](https://kubernetes.io/docs/tasks/tools/#kubectl) command line tool.
 
 ### Deploy the Toystore example API:

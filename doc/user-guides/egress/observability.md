@@ -4,7 +4,7 @@ The same metrics, access logs, and tracing infrastructure that works on ingress 
 
 ## Prerequisites
 
-- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](/latest/getting-started) guide.
+- Kubernetes cluster with Kuadrant operator and Istio installed. See the [Getting Started](https://docs.kuadrant.io/1.5.x/getting-started/) guide.
 - Egress gateway environment deployed. See the [Egress Gateway Setup](egress-gateway.md) guide.
 - Prometheus configured to scrape Istio proxy metrics (included in the [observability stack](../../observability/README.md)).
 

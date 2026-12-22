@@ -52,7 +52,7 @@ spec:
 ### Load Balancing section
 
 This section must be filled out and indicates to the dns component that the targets of this policy should be setup to handle more than one gateway. It is required to define values for the weighted and geo options. These values are used for the records created by the policy controller based on the target gateway.
-To read more detail about each of the fields in the loadbalanced section take a look at [DNS Overview](https://docs.kuadrant.io/latest/kuadrant-operator/doc/dns/#high-level-example-and-field-definition)
+To read more detail about each of the fields in the loadbalanced section take a look at [DNS LoadBalancingSpec](https://docs.kuadrant.io/1.5.x/kuadrant-operator/doc/reference/dnspolicy/#loadbalancingspec)
 
 
 

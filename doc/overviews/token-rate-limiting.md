@@ -2,7 +2,7 @@
 
 A Kuadrant TokenRateLimitPolicy custom resource enables token-based rate limiting for AI/LLM workloads in a Gateway API network:
 
-1. Targets Gateway API networking resources such as [HTTPRoutes](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.HTTPRoute) and [Gateways](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.Gateway)
+1. Targets Gateway API networking resources such as [HTTPRoutes](https://gateway-api.sigs.k8s.io/reference/api-spec/main/spec/#httproute) and [Gateways](https://gateway-api.sigs.k8s.io/reference/api-spec/main/spec/#gateway)
 2. Automatically tracks actual token consumption from OpenAI-compatible API responses
 3. Supports user segmentation and sophisticated limiting strategies
 4. Integrates with AuthPolicy for user-based rate limiting using authentication claims

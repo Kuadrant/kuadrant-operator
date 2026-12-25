@@ -11,6 +11,7 @@ The scraped metrics are used in the [Example Dashboards and Alerts](../../observ
 
 - You have installed Kuadrant in a Kubernetes cluster.
 - You have installed the [Prometheus Operator](https://github.com/prometheus-operator/prometheus-operator).
+  If you install the Prometheus Operator (`ServiceMonitor` and `PodMonitor` CRDs) after the Kuadrant operator has started, restart the Kuadrant operator so it detects the CRDs and registers the observability watches and reconciler.
 
 ## Enabling Observability
 
